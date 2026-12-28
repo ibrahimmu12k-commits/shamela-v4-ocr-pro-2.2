@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 import zstandard
 
-HOME_DEFAULT = Path(r"D:\shamela-v4-ocr-pro")
+HOME_DEFAULT = Path(__file__).resolve().parents[2]
 ABL_SOURCE_DEFAULT = Path(r"C:\Program Files\ABLibrary\backend")
 DOWNLOAD_BASE_URL = "https://grpc.ablibrary.net/download"
 USER_AGENT = "ABLibrary/4.56.4 (Windows NT 10.0; Win64; x64)"
