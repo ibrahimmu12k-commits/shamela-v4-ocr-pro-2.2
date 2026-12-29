@@ -41,7 +41,9 @@ jobs:
             }
           }
           '@
-          $start = Start-Process $env:ComSpec -ArgumentList '/d /c Setup-And-Launch.cmd' -PassThru -Wait
+          $start = Start-Process $env:ComSpec -ArgumentList '/d /c Setup-And-Launch.cmd' -PassThru
+          # Wait only for cmd.exe, never for the entire GUI process tree.
+          if (!$start.WaitForExit(20000)) {throw 'Setup did not return'}
           "setup exit=$($start.ExitCode)"
           $ready = 0
           for ($i=0; $i -lt 20; $i++) {
@@ -55,6 +57,22 @@ jobs:
               }
             }
             if (!$live.Count -or $ready -ge 3) {break}
+            if ($i -ge 3 -and $cls -eq '#32770') {break}
           }
           Get-ChildItem -Recurse -Filter '*.log' | ForEach-Object { $_.FullName; Get-Content $_.FullName -Tail 10 }
-          if ($ready -lt 3) {throw 'The versioned x64 GUI did not present a responsive Qt window'}
+          if ($ready -lt 3) {
+            # Report whether a packaging failure precedes the versioned application.
+            if (!($live | Where-Object Path -like "$env:APP_ROOT\app\*")) {
+              $app = Join-Path $env:APP_ROOT 'app\win\64\112\shamela.exe'
+              if (Test-Path -LiteralPath $app) {
+                Start-Process -FilePath $app -WorkingDirectory $env:APP_ROOT
+                foreach ($n in 1..5) {
+                  Start-Sleep 4
+                  Get-Process shamela -ErrorAction SilentlyContinue | ForEach-Object {
+                    Write-Host "Direct: $($_.Path) class=$([WindowInfo]::Class($_.MainWindowHandle)) title=$($_.MainWindowTitle)"
+                  }
+                }
+              }
+            }
+            throw 'The versioned x64 GUI did not present a responsive Qt window'
+          }
