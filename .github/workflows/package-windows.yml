@@ -1,0 +1,83 @@
+name: Package Shamela for Windows
+on:
+  push:
+    branches: [packaging/windows]
+    paths: [.github/workflows/package-windows.yml]
+
+# The application and release tag stay on their original source commit.
+permissions:
+  contents: write
+concurrency: shamela-windows-release
+
+jobs:
+  package:
+    if: github.repository == 'ibrahimmu12k-commits/shamela-v4-ocr-pro-2.2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_REPO: ${{ github.repository }}
+      SOURCE: 5e555eedd5c5de61da44bc96e3a54139d120fb66
+      RELEASE: v2.2.1-rc.1
+      OUTPUT: Shamela-OCR-Pro-CPU-Windows.zip
+      BASE_SHA256: 6695d19d5a43e22d4dd12eaffb1efb0a0b354300ee8df5c59595bbfb1c86a5fb
+      MANIFEST_SHA256: 01145e2c96c56e8db8ee29b623f9fa3003c278ff0b2c4e930c12da4508ef9b13
+    steps:
+      - name: Fetch the pinned application and portable runtime
+        run: |
+          set -euo pipefail
+          git init -q app-source
+          git -C app-source fetch -q --depth 1 "https://github.com/$GH_REPO.git" "$SOURCE"
+          git -C app-source archive -o ../source.zip "$SOURCE"
+          curl --fail --location --retry 2 --output base.zip \
+            "https://github.com/$GH_REPO/releases/download/v2.2.0/Shamela-v4-OCR-Pro-2.2-Portable.zip"
+          echo "$BASE_SHA256  base.zip" | sha256sum --check -
+      - name: Assemble the portable tree and verify every file
+        run: |
+          python3 - <<'PY'
+          from hashlib import sha256
+          from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+          import os, re, shutil
+
+          excluded = re.compile(
+              r'(?i)(?:^|/)(?:__pycache__|scratch_[^/]*|backups?|\.git|tmp|temp|tests?|demos?|turtledemo|testdata)(?:/|$)'
+              r'|\.(?:bak|orig|tmp|log|pyc|pyo|old|dmp)(?:$|[-.])|-(?:wal|shm|journal)$|(?:^|/)(?:test_[^/]*|[^/]*_test)\.py$')
+          def include(name):
+              return (not name.endswith('/') and not excluded.search(name)
+                      and name not in {'.gitignore', 'Thumbs.db', '.DS_Store'}
+                      and not name.startswith(('pdf/', 'database/abl/cache/', 'database/abl/staging/',
+                                               'database/jvm/', 'database/update/instance.key')))
+
+          with ZipFile('source.zip') as src, ZipFile('base.zip') as base, \
+                  ZipFile(os.environ['OUTPUT'], 'x', ZIP_DEFLATED, compresslevel=6) as dest:
+              if src.comment.decode() != os.environ['SOURCE']:
+                  raise RuntimeError('Unexpected source revision')
+              overlay = {name:src.read(name) for name in src.namelist() if include(name)}
+              for name in base.namelist():
+                  if include(name) and name not in overlay:
+                      with base.open(name) as reader, dest.open(name,'w') as writer:
+                          shutil.copyfileobj(reader, writer, 1024*1024)
+              for name, data in overlay.items():
+                  if name.endswith('.cmd'):
+                      data = data.replace(b'\r\n',b'\n').replace(b'\n',b'\r\n')
+                  # Match the timestamp of the vetted release candidate.
+                  info = ZipInfo(name, (2026,12,29,7,59,42))
+                  dest.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=6)
+              dest.comment = src.comment
+
+          with ZipFile(os.environ['OUTPUT']) as archive:
+              manifest = sha256()
+              for name in sorted(archive.namelist()):
+                  manifest.update(name.encode() + b'\0' + sha256(archive.read(name)).digest())
+              if manifest.hexdigest() != os.environ['MANIFEST_SHA256']:
+                  raise RuntimeError('Package differs from the verified portable tree')
+              print(len(archive.namelist()), manifest.hexdigest())
+          PY
+          sha256sum "$OUTPUT"
+      - name: Attach to the matching draft without replacing any assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE" --json isDraft,isPrerelease,targetCommitish,assets |
+            jq -e --arg sha "$SOURCE" '.isDraft and .isPrerelease and .targetCommitish == $sha and (.assets | length == 0)'
+          gh release upload "$RELEASE" "$OUTPUT"
