@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        folder: [Shamela-OCR-Pro-CPU-Windows, "Shamela Library"]
+        folder: [Shamela-OCR-Pro-CPU-Windows, Original]
     timeout-minutes: 6
     env:
       ARCHIVE: Shamela-OCR-Pro-CPU-Windows.zip
@@ -21,6 +21,11 @@ jobs:
       - name: Extract published ZIP into a fresh directory
         shell: pwsh
         run: |
+          if ('${{ matrix.folder }}' -eq 'Original') {
+            $env:RELEASE='v2.2.0'
+            $env:ARCHIVE='Shamela-v4-OCR-Pro-2.2-Portable.zip'
+            $env:SHA256='6695d19d5a43e22d4dd12eaffb1efb0a0b354300ee8df5c59595bbfb1c86a5fb'
+          }
           curl.exe -fsSL --retry 2 -o package.zip "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE/$env:ARCHIVE"
           if ((Get-FileHash package.zip).Hash -ne $env:SHA256) { throw 'Package checksum mismatch' }
           $root = Join-Path $env:RUNNER_TEMP '${{ matrix.folder }}'
@@ -46,6 +51,23 @@ jobs:
           }
           '@
           Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+          # Collect the startup exception on a disposable runner in case the core
+          # presents the generic "files missing" dialog instead of its cause.
+          $env:STARTUP_TRACE = Join-Path $env:RUNNER_TEMP 'startup.txt'
+          @'
+          import sys
+          def record_startup(frame, event, arg):
+              if event == 'call' and not frame.f_code.co_filename.endswith('shamela.py'):
+                  return None
+              if event == 'exception':
+                  with open(os.environ['STARTUP_TRACE'], 'a', encoding='utf-8') as fh:
+                      print(frame.f_code.co_name, frame.f_lineno, arg[0].__name__, str(arg[1])[:400], file=fh)
+              return record_startup
+          with open(os.environ['STARTUP_TRACE'],'w',encoding='utf-8') as fh:
+              print('Python',sys.version,sys.executable,file=fh)
+          sys.settrace(record_startup)
+          '@ | Add-Content -LiteralPath '.\app\win\64\112\lib\shamela_ext\bootstrap.py' -Encoding utf8
+          Get-ChildItem 'app\win\64\jre\*\done.manifest','app\lucene\*\done.manifest' | ForEach-Object { Write-Host $_.FullName }
           $start = Start-Process $env:ComSpec -ArgumentList '/d /c Setup-And-Launch.cmd' -PassThru
           # Wait only for cmd.exe, never for the entire GUI process tree.
           if (!$start.WaitForExit(20000)) {throw 'Setup did not return'}
@@ -69,5 +91,6 @@ jobs:
               break
             }
           }
+          if (Test-Path $env:STARTUP_TRACE) {Get-Content $env:STARTUP_TRACE | Select-Object -Last 12}
           Get-ChildItem -Recurse -Filter '*.log' | ForEach-Object { $_.FullName; Get-Content $_.FullName -Tail 8 }
           if ($ready -lt 3) {throw 'The versioned x64 GUI did not present a responsive Qt window'}
