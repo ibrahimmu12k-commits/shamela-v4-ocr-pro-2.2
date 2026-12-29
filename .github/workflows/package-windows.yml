@@ -16,11 +16,11 @@ jobs:
     timeout-minutes: 15
     env:
       GH_REPO: ${{ github.repository }}
-      SOURCE: 5e555eedd5c5de61da44bc96e3a54139d120fb66
-      RELEASE: v2.2.1-rc.1
+      SOURCE: 3bd71adadd11ad7849930a45a7e4aa04f2291e01
+      RELEASE: v2.2.1-rc.2
       OUTPUT: Shamela-OCR-Pro-CPU-Windows.zip
       BASE_SHA256: 6695d19d5a43e22d4dd12eaffb1efb0a0b354300ee8df5c59595bbfb1c86a5fb
-      MANIFEST_SHA256: 01145e2c96c56e8db8ee29b623f9fa3003c278ff0b2c4e930c12da4508ef9b13
+      MANIFEST_SHA256: 8ede6083031d3701b3ca503f3d3b28a28c86218f258519f98cae81421f054147
     steps:
       - name: Fetch the pinned application and portable runtime
         run: |
@@ -31,6 +31,12 @@ jobs:
           curl --fail --location --retry 2 --output base.zip \
             "https://github.com/$GH_REPO/releases/download/v2.2.0/Shamela-v4-OCR-Pro-2.2-Portable.zip"
           echo "$BASE_SHA256  base.zip" | sha256sum --check -
+      - name: Build the additive startup repair
+        run: |
+          set -euo pipefail
+          git -C app-source fetch -q --depth 1 "https://github.com/$GH_REPO.git" "$GITHUB_SHA"
+          git -C app-source checkout FETCH_HEAD -- .github/runtime.py .github/wheels.lock
+          python3 app-source/.github/runtime.py
       - name: Assemble the portable tree and verify every file
         run: |
           python3 - <<'PY'
@@ -52,6 +58,10 @@ jobs:
               if src.comment.decode() != os.environ['SOURCE']:
                   raise RuntimeError('Unexpected source revision')
               overlay = {name:src.read(name) for name in src.namelist() if include(name)}
+              with ZipFile('Shamela-Startup-Fix-x64.zip') as repair:
+                  if not set(repair.namelist()).isdisjoint(set(base.namelist()) | set(overlay)):
+                      raise RuntimeError('Repair must be additive')
+                  overlay.update({n:repair.read(n) for n in repair.namelist()})
               for name in base.namelist():
                   if include(name) and name not in overlay:
                       with base.open(name) as reader, dest.open(name,'w') as writer:
@@ -80,4 +90,4 @@ jobs:
           set -euo pipefail
           gh release view "$RELEASE" --json isDraft,isPrerelease,targetCommitish,assets |
             jq -e --arg sha "$SOURCE" '.isDraft and .isPrerelease and .targetCommitish == $sha and (.assets | length == 0)'
-          gh release upload "$RELEASE" "$OUTPUT"
+          gh release upload "$RELEASE" "$OUTPUT" Shamela-Startup-Fix-x64.zip
