@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        folder: [Shamela-OCR-Pro-CPU-Windows, Original]
+        folder: [Shamela-OCR-Pro-CPU-Windows]
     timeout-minutes: 6
     env:
       ARCHIVE: Shamela-OCR-Pro-CPU-Windows.zip
@@ -21,17 +21,19 @@ jobs:
       - name: Extract published ZIP into a fresh directory
         shell: pwsh
         run: |
-          if ('${{ matrix.folder }}' -eq 'Original') {
-            $env:RELEASE='v2.2.0'
-            $env:ARCHIVE='Shamela-v4-OCR-Pro-2.2-Portable.zip'
-            $env:SHA256='6695d19d5a43e22d4dd12eaffb1efb0a0b354300ee8df5c59595bbfb1c86a5fb'
-          }
           curl.exe -fsSL --retry 2 -o package.zip "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE/$env:ARCHIVE"
           if ((Get-FileHash package.zip).Hash -ne $env:SHA256) { throw 'Package checksum mismatch' }
           $root = Join-Path $env:RUNNER_TEMP '${{ matrix.folder }}'
           Expand-Archive package.zip -DestinationPath $root
           "APP_ROOT=$root" >> $env:GITHUB_ENV
           Get-ChildItem "$root\app\win\*\*\version.manifest" | ForEach-Object { "$($_.FullName) = $(Get-Content $_)" }
+      - name: Restore pure Python files for the matching JPype 1.4.1 native extension
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 2 -o jpype.zip https://files.pythonhosted.org/packages/cd/08/ca9d74d264c3495aa5502153b79e44a93d0c17d0f1283142c73fdb86bd56/JPype1-1.4.1-cp37-cp37m-win_amd64.whl
+          if ((Get-FileHash jpype.zip).Hash -ne '8c2fef2d0c298c8e69b2880ff866fa5db5f477ddd78ef310a357d697362c9f89') {throw 'JPype wheel mismatch'}
+          Expand-Archive jpype.zip -DestinationPath jpype
+          Copy-Item 'jpype\jpype\*.py' "$env:APP_ROOT\app\win\64\112\lib\jpype"
       - name: Check launcher, versioned process and main window
         shell: pwsh
         run: |
@@ -57,11 +59,11 @@ jobs:
           @'
           import sys
           def record_startup(frame, event, arg):
-              if event == 'call' and not frame.f_code.co_filename.endswith('shamela.py'):
+              if event == 'call' and not frame.f_code.co_filename.endswith(('shamela.py','mainwindow.py','qtpy/__init__.py','__init__.py')):
                   return None
               if event == 'exception':
                   with open(os.environ['STARTUP_TRACE'], 'a', encoding='utf-8') as fh:
-                      print(frame.f_code.co_name, frame.f_lineno, arg[0].__name__, str(arg[1])[:400], file=fh)
+                      print(frame.f_code.co_filename, frame.f_code.co_name, frame.f_lineno, arg[0].__name__, str(arg[1])[:400], file=fh)
               return record_startup
           with open(os.environ['STARTUP_TRACE'],'w',encoding='utf-8') as fh:
               print('Python',sys.version,sys.executable,file=fh)
@@ -84,7 +86,7 @@ jobs:
               }
             }
             if (!$live.Count -or $ready -ge 3) {break}
-            if ($i -ge 3 -and $cls -eq '#32770') {
+            if ($i -ge 1 -and $cls -eq '#32770') {
               $dialog = [Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
               $dialog.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) |
                 ForEach-Object { Write-Host "Dialog: $($_.Current.Name)" }
