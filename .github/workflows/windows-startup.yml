@@ -1,0 +1,60 @@
+name: Windows portable startup
+on:
+  push:
+    branches: [packaging/windows]
+    paths: [.github/workflows/windows-startup.yml]
+  workflow_call:
+permissions: {}
+jobs:
+  startup:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    env:
+      ARCHIVE: Shamela-OCR-Pro-CPU-Windows.zip
+      RELEASE: v2.2.1-rc.1
+      SHA256: 4e80a38ec7282ac20aee19f215d307f4dea3cadf6a07e680b62d29db4d06357e
+    steps:
+      - name: Extract published ZIP into a fresh directory
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 2 -o package.zip "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE/$env:ARCHIVE"
+          if ((Get-FileHash package.zip).Hash -ne $env:SHA256) { throw 'Package checksum mismatch' }
+          $root = Join-Path $env:RUNNER_TEMP 'المكتبة الشاملة'
+          Expand-Archive package.zip -DestinationPath $root
+          "APP_ROOT=$root" >> $env:GITHUB_ENV
+          Get-ChildItem "$root\app\win\*\*\version.manifest" | ForEach-Object { "$($_.FullName) = $(Get-Content $_)" }
+      - name: Check launcher, versioned process and main window
+        shell: pwsh
+        run: |
+          Set-Location -LiteralPath $env:APP_ROOT
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class WindowInfo {
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+            public static extern int GetClassName(IntPtr hwnd, StringBuilder name, int size);
+            public static string Class(IntPtr hwnd) {
+              var s = new StringBuilder(256);
+              GetClassName(hwnd,s,s.Capacity);
+              return s.ToString();
+            }
+          }
+          '@
+          $start = Start-Process $env:ComSpec -ArgumentList '/d /c Setup-And-Launch.cmd' -PassThru -Wait
+          "setup exit=$($start.ExitCode)"
+          $ready = 0
+          for ($i=0; $i -lt 20; $i++) {
+            Start-Sleep 3
+            $live = @(Get-Process -Name shamela -ErrorAction SilentlyContinue)
+            foreach ($p in $live) {
+              $cls = [WindowInfo]::Class($p.MainWindowHandle)
+              Write-Host "$($p.Id) $($p.Path) class=$cls title=$($p.MainWindowTitle) responding=$($p.Responding)"
+              if ($p.Path -like "$env:APP_ROOT\app\win\64\*\shamela.exe" -and $cls -like 'Qt*' -and $p.MainWindowTitle -and $p.Responding) {
+                $ready++
+              }
+            }
+            if (!$live.Count -or $ready -ge 3) {break}
+          }
+          Get-ChildItem -Recurse -Filter '*.log' | ForEach-Object { $_.FullName; Get-Content $_.FullName -Tail 10 }
+          if ($ready -lt 3) {throw 'The versioned x64 GUI did not present a responsive Qt window'}
