@@ -2,7 +2,7 @@ name: Windows portable startup
 on:
   push:
     branches: [packaging/windows]
-    paths: [.github/workflows/windows-startup.yml]
+    paths: [.github/workflows/windows-startup.yml, .github/runtime.py, .github/wheels.lock]
   workflow_call:
 permissions: {}
 jobs:
@@ -27,13 +27,15 @@ jobs:
           Expand-Archive package.zip -DestinationPath $root
           "APP_ROOT=$root" >> $env:GITHUB_ENV
           Get-ChildItem "$root\app\win\*\*\version.manifest" | ForEach-Object { "$($_.FullName) = $(Get-Content $_)" }
-      - name: Restore pure Python files for the matching JPype 1.4.1 native extension
+      - name: Restore matching x64 bindings without changing DLLs
         shell: pwsh
         run: |
-          curl.exe -fsSL --retry 2 -o jpype.zip https://files.pythonhosted.org/packages/cd/08/ca9d74d264c3495aa5502153b79e44a93d0c17d0f1283142c73fdb86bd56/JPype1-1.4.1-cp37-cp37m-win_amd64.whl
-          if ((Get-FileHash jpype.zip).Hash -ne '8c2fef2d0c298c8e69b2880ff866fa5db5f477ddd78ef310a357d697362c9f89') {throw 'JPype wheel mismatch'}
-          Expand-Archive jpype.zip -DestinationPath jpype
-          Copy-Item 'jpype\jpype\*.py' "$env:APP_ROOT\app\win\64\112\lib\jpype"
+          git init -q
+          git fetch -q --depth 1 "https://github.com/$env:GITHUB_REPOSITORY.git" "$env:GITHUB_SHA"
+          git checkout FETCH_HEAD -- .github/runtime.py .github/wheels.lock
+          python .github/runtime.py
+          if ($LASTEXITCODE) { throw 'Could not assemble startup repair' }
+          Expand-Archive Shamela-Startup-Fix-x64.zip -DestinationPath $env:APP_ROOT
       - name: Check launcher, versioned process and main window
         shell: pwsh
         run: |
@@ -53,23 +55,6 @@ jobs:
           }
           '@
           Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-          # Collect the startup exception on a disposable runner in case the core
-          # presents the generic "files missing" dialog instead of its cause.
-          $env:STARTUP_TRACE = Join-Path $env:RUNNER_TEMP 'startup.txt'
-          @'
-          import sys
-          def record_startup(frame, event, arg):
-              if event == 'call' and not frame.f_code.co_filename.endswith(('shamela.py','mainwindow.py','qtpy/__init__.py','__init__.py')):
-                  return None
-              if event == 'exception':
-                  with open(os.environ['STARTUP_TRACE'], 'a', encoding='utf-8') as fh:
-                      print(frame.f_code.co_filename, frame.f_code.co_name, frame.f_lineno, arg[0].__name__, str(arg[1])[:400], file=fh)
-              return record_startup
-          with open(os.environ['STARTUP_TRACE'],'w',encoding='utf-8') as fh:
-              print('Python',sys.version,sys.executable,file=fh)
-          sys.settrace(record_startup)
-          '@ | Add-Content -LiteralPath '.\app\win\64\112\lib\shamela_ext\bootstrap.py' -Encoding utf8
-          Get-ChildItem 'app\win\64\jre\*\done.manifest','app\lucene\*\done.manifest' | ForEach-Object { Write-Host $_.FullName }
           $start = Start-Process $env:ComSpec -ArgumentList '/d /c Setup-And-Launch.cmd' -PassThru
           # Wait only for cmd.exe, never for the entire GUI process tree.
           if (!$start.WaitForExit(20000)) {throw 'Setup did not return'}
@@ -93,6 +78,5 @@ jobs:
               break
             }
           }
-          if (Test-Path $env:STARTUP_TRACE) {Get-Content $env:STARTUP_TRACE | Select-Object -Last 12}
           Get-ChildItem -Recurse -Filter '*.log' | ForEach-Object { $_.FullName; Get-Content $_.FullName -Tail 8 }
           if ($ready -lt 3) {throw 'The versioned x64 GUI did not present a responsive Qt window'}
