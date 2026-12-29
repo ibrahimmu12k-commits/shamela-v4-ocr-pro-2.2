@@ -11,12 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        folder: [Shamela-OCR-Pro-CPU-Windows]
+        folder: ["Shamela Library"]
     timeout-minutes: 6
     env:
       ARCHIVE: Shamela-OCR-Pro-CPU-Windows.zip
-      RELEASE: v2.2.1-rc.1
-      SHA256: 4e80a38ec7282ac20aee19f215d307f4dea3cadf6a07e680b62d29db4d06357e
+      RELEASE: v2.2.1-rc.2
+      SHA256: 0fd103b3a00de0f5a7670be6fc640fe9a097339082bda2f2af44ad68817ec653
     steps:
       - name: Extract published ZIP into a fresh directory
         shell: pwsh
@@ -27,15 +27,6 @@ jobs:
           Expand-Archive package.zip -DestinationPath $root
           "APP_ROOT=$root" >> $env:GITHUB_ENV
           Get-ChildItem "$root\app\win\*\*\version.manifest" | ForEach-Object { "$($_.FullName) = $(Get-Content $_)" }
-      - name: Restore matching x64 bindings without changing DLLs
-        shell: pwsh
-        run: |
-          git init -q
-          git fetch -q --depth 1 "https://github.com/$env:GITHUB_REPOSITORY.git" "$env:GITHUB_SHA"
-          git checkout FETCH_HEAD -- .github/runtime.py .github/wheels.lock
-          python .github/runtime.py
-          if ($LASTEXITCODE) { throw 'Could not assemble startup repair' }
-          Expand-Archive Shamela-Startup-Fix-x64.zip -DestinationPath $env:APP_ROOT
       - name: Check launcher, versioned process and main window
         shell: pwsh
         run: |
@@ -66,7 +57,7 @@ jobs:
             foreach ($p in $live) {
               $cls = [WindowInfo]::Class($p.MainWindowHandle)
               Write-Host "$($p.Id) $($p.Path) class=$cls title=$($p.MainWindowTitle) responding=$($p.Responding)"
-              if ($p.Path -like "$env:APP_ROOT\app\win\64\*\shamela.exe" -and $cls -like 'Qt*' -and $p.MainWindowTitle -and $p.Responding) {
+              if ($p.Path -like "$env:APP_ROOT\app\win\64\*\shamela.exe" -and $cls -like 'Qt*' -and $p.MainWindowTitle -like '*المكتبة الشاملة المطورة*' -and $p.Responding) {
                 $ready++
               }
             }
