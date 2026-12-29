@@ -11,6 +11,7 @@ import ctypes
 import json
 import os
 import threading
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -99,7 +100,7 @@ def get_config(force_reload: bool = False) -> dict[str, Any]:
                 st = TUNING_JSON_PATH.stat()
                 mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
                 if force_reload or _CACHED_CONFIG is None or mtime_ns != _CACHED_MTIME_NS:
-                    raw = json.loads(TUNING_JSON_PATH.read_text(encoding="utf-8"))
+                    raw = json.loads(TUNING_JSON_PATH.read_text(encoding="utf-8-sig"))
                     if isinstance(raw, dict):
                         _CACHED_CONFIG = _deep_merge(_DEFAULT_CONFIG, raw)
                     else:
@@ -133,7 +134,7 @@ def update_config_fields(patch: dict[str, Any]) -> dict[str, Any]:
         existing: dict[str, Any] = {}
         if TUNING_JSON_PATH.is_file():
             try:
-                loaded = json.loads(TUNING_JSON_PATH.read_text(encoding="utf-8"))
+                loaded = json.loads(TUNING_JSON_PATH.read_text(encoding="utf-8-sig"))
                 if isinstance(loaded, dict):
                     existing = loaded
             except Exception:
@@ -235,20 +236,67 @@ def on_battery() -> bool:
         return False
 
 
+# Selection is scoped to each call, including direct extract() outside a batch.
+active_mode = ContextVar("ocr_mode", default="auto")
+
+
+def cpu_only(mode=None):
+    return (mode or active_mode.get()) in ("cpu_fast", "fast") or os.getenv("OCR_CPU") == "1"
+
+
+def available_cpus():
+    cores = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        cores = min(cores, len(os.sched_getaffinity(0)))
+    elif os.name == "nt":
+        mask, system = ctypes.c_size_t(), ctypes.c_size_t()
+        kernel = ctypes.windll.kernel32
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.GetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                                  ctypes.POINTER(ctypes.c_size_t)]
+        if kernel.GetProcessAffinityMask(kernel.GetCurrentProcess(), ctypes.byref(mask), ctypes.byref(system)):
+            cores = min(cores, mask.value.bit_count())
+    return max(1, cores)
+
+
+def available_memory_mib():
+    """Physical and commit headroom on Windows, with conservative fallback."""
+    try:
+        if os.name == "nt":
+            status = (ctypes.c_ulonglong * 8)()
+            status[0] = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(status):
+                return min(status[2], status[4]) // (1024 * 1024)
+        else:
+            return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 2048
+
+
 def compute_optimal_prefetch_workers(mode: str, free_ram_mib: int) -> int:
     """Bound page preparation by available CPU, RAM and power profile."""
     cfg = get_config()
     gpu_cfg = cfg.get("gpu_acceleration") or {}
-    if mode in ("cpu_fast", "fast"):
-        cpu_logical = os.cpu_count() or 4
-        return max(1, min(4, cpu_logical // 3, max(1, (free_ram_mib - 1600) // 750)))
+    cpu_logical = available_cpus()
+    if cpu_only(mode):
+        # Share weights across native workers. Reserve memory for the UI and OS.
+        ram_cap = max(1, (free_ram_mib - 1024) // 640)
+        cap = max(1, int(gpu_cfg.get("max_inflight_pages") or 4))
+        requested = gpu_cfg.get("cpu_prefetch_workers")
+        if isinstance(requested, int) and requested > 0:
+            cap = min(cap, requested)
+        if gpu_cfg.get("power_profile") == "conservative":
+            cap = 1
+        if on_battery():
+            cap = min(cap, max(1, int(gpu_cfg.get("battery_prefetch_cap") or 3)))
+        return max(1, min(cap, ram_cap, (cpu_logical + 1) // 2, 8))
 
     raw_pref = gpu_cfg.get("cpu_prefetch_workers", "auto")
     if isinstance(raw_pref, int) and raw_pref >= 1:
         wanted = raw_pref
     else:
         prof = str(gpu_cfg.get("power_profile") or "max_throughput").lower()
-        cpu_logical = os.cpu_count() or 4
         if prof == "conservative":
             wanted = 1
         elif prof == "balanced":
@@ -263,4 +311,4 @@ def compute_optimal_prefetch_workers(mode: str, free_ram_mib: int) -> int:
     max_inflight = max(1, int(gpu_cfg.get("max_inflight_pages") or 4))
     if on_battery():
         wanted = min(wanted, max(1, int(gpu_cfg.get("battery_prefetch_cap", 3))))
-    return max(1, min(wanted, ram_cap, max_inflight, os.cpu_count() or 4, 8))
+    return max(1, min(wanted, ram_cap, max_inflight, cpu_logical, 8))

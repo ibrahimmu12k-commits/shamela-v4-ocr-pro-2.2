@@ -11,10 +11,13 @@ from __future__ import print_function
 
 import os
 import sqlite3
+import threading
+import time
+from contextlib import closing
 import traceback
 from pathlib import Path
 
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, Signal, Slot
 from qtpy.QtWidgets import QMenu, QMessageBox, QSizePolicy
 
 from shamela_ext import shamela_sync
@@ -23,96 +26,128 @@ from shamela_ext.catalog_guard import CUSTOM_ID_FLOOR
 _installed = False
 
 
-def get_added_book_ids(allowed_set=None):
-    """Return deduplicated list of all uploaded/added Shamela book IDs (newest first)."""
-    seen = set()
-    ordered = []
+_cache_lock = threading.Lock()
+_cache = (None, 0, ())
 
-    def _add(bid):
-        if bid is None:
-            return
-        try:
-            b = int(bid)
-        except Exception:
-            return
-        if b in seen:
-            return
-        if allowed_set is not None and b not in allowed_set:
-            return
-        seen.add(b)
-        ordered.append(b)
 
-    # 1. Read from custom_books_ext.db (layer1_sources) ordered newest first
+def _stamp(path):
     try:
-        ext_db = shamela_sync.get_ext_db_path()
-        if ext_db and os.path.isfile(ext_db):
-            uri = Path(ext_db).resolve().as_uri() + "?mode=ro"
-            con = sqlite3.connect(uri, uri=True, timeout=5.0)
-            try:
-                rows = con.execute(
+        st = os.stat(str(path))
+        return st.st_mtime_ns, st.st_size, st.st_ino
+    except FileNotFoundError:
+        return None
+
+
+def _read_ids(home):
+    """Use independent short-lived readers. Never share a Qt thread's CoreDb cursor."""
+    global _cache
+    paths = [Path(shamela_sync.get_ext_db_path(home)), Path(home) / "database" / "master.db"]
+    stamp = tuple((str(p), _stamp(p), _stamp(str(p) + "-wal")) for p in paths)
+    with _cache_lock:
+        if stamp == _cache[0] and time.monotonic() < _cache[1]:
+            return _cache[2]
+    ids = {}
+    incomplete = set()
+    for index, path in enumerate(paths):
+        if not path.is_file():
+            continue
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as con:
+            if index == 0:
+                incomplete = {bid for (bid,) in con.execute(
                     "SELECT shamela_book_id FROM layer1_sources "
-                    "WHERE shamela_book_id IS NOT NULL "
-                    "ORDER BY created_at DESC, shamela_book_id DESC"
-                )
-                for row in rows:
-                    _add(row[0])
-            finally:
-                con.close()
-    except Exception:
-        traceback.print_exc()
+                    "WHERE shamela_book_id IS NOT NULL AND sync_state!='indexed'")}
+                rows = con.execute("SELECT shamela_book_id FROM layer1_sources "
+                                   "WHERE shamela_book_id IS NOT NULL AND sync_state='indexed' "
+                                   "ORDER BY created_at DESC, shamela_book_id DESC")
+            else:
+                rows = con.execute("SELECT book_id FROM book WHERE major_ondisk>0 AND "
+                                   "(book_id>=? OR meta_data LIKE ?) ORDER BY book_id DESC",
+                                   (CUSTOM_ID_FLOOR, '%"custom_ext"%'))
+            for (bid,) in rows:
+                if bid not in incomplete:
+                    ids[int(bid)] = None
+    result = tuple(ids)
+    with _cache_lock:
+        _cache = (stamp, time.monotonic() + 2, result)
+    return result
 
-    # 2. Also include any custom books present in master.db (ID >= CUSTOM_ID_FLOOR or custom_ext metadata)
-    try:
-        import dbmanager
-        core = dbmanager.CoreDb()
-        rows = core.cur.execute(
-            "SELECT book_id FROM book "
-            "WHERE book_id >= ? OR meta_data LIKE ? "
-            "ORDER BY book_id DESC",
-            (CUSTOM_ID_FLOOR, '%"custom_ext"%'),
-        ).fetchall()
-        for row in rows:
-            _add(row[0])
-    except Exception:
-        traceback.print_exc()
 
-    return ordered
+def get_added_book_ids(allowed_set=None):
+    return [bid for bid in _read_ids(shamela_sync.get_shamela_home())
+            if allowed_set is None or bid in allowed_set]
 
 
 def _make_show_added_books_class():
     import bookslist
 
     class ShowAddedBooks(bookslist.ShowBase):
+        _loaded = Signal(object, str)
+
         def __init__(self, select_widget):
+            self._loading = False
+            self._reload_pending = False
+            self._keep_position = False
+            self._ready = False
             super(ShowAddedBooks, self).__init__(select_widget, "added_books")
+            self._loaded.connect(self._apply_ids, Qt.QueuedConnection)
+            self._ready = True
             self.setSay("قائمة الكتب المضافة")
+            self.setSource()
             view = getattr(self.books, "view", None)
             if view is not None:
                 view.setContextMenuPolicy(Qt.CustomContextMenu)
                 view.customContextMenuRequested.connect(self._on_context_menu)
 
         def setSource(self, keep_position=False):
+            if not self._ready:
+                return
+            self._keep_position = keep_position
+            if self._loading:
+                self._reload_pending = True
+                return
+            self._loading = True
+            home = shamela_sync.get_shamela_home()
+            signal = self._loaded
+
+            def load():
+                try:
+                    ids, error = _read_ids(home), ""
+                except Exception as exc:
+                    ids, error = (), str(exc)
+                try:
+                    signal.emit(ids, error)
+                except RuntimeError:
+                    return  # The tab was destroyed during the database read.
+
+            threading.Thread(target=load, name="shamela-added-books", daemon=True).start()
+
+        @Slot(object, str)
+        def _apply_ids(self, ids, error):
+            self._loading = False
+            if self._reload_pending:
+                self._reload_pending = False
+                self.setSource(self._keep_position)
+                return
+            if error:
+                self.setSay("تعذّر تحميل الكتب المضافة — " + error)
+                return
+            self.setSay("قائمة الكتب المضافة")
             allowed = getattr(self.select_widget, "allowed_set", None)
-            book_list = get_added_book_ids(allowed_set=allowed)
-            self.books.setSource(book_list, keep_position=keep_position)
+            visible = [bid for bid in ids if allowed is None or bid in allowed]
+            self.books.setSource(visible, keep_position=self._keep_position)
 
         def reinstall(self):
             self.setSource(keep_position=True)
 
         def _get_book_titles(self, book_ids):
-            titles = []
-            try:
-                import dbmanager
-                core = dbmanager.CoreDb()
-                for bid in book_ids:
-                    row = core.cur.execute(
-                        "SELECT book_name FROM book WHERE book_id = ?",
-                        (int(bid),),
-                    ).fetchone()
-                    titles.append(row[0] if row and row[0] else str(bid))
-            except Exception:
-                titles = [str(b) for b in book_ids]
-            return titles
+            import dbmanager
+            cursor = dbmanager.CoreDb().cur
+            names = {}
+            for start in range(0, len(book_ids), 400):
+                ids = [int(b) for b in book_ids[start:start + 400]]
+                query = "SELECT book_id,book_name FROM book WHERE book_id IN ({})"
+                names.update(cursor.execute(query.format(",".join("?" for _ in ids)), ids).fetchall())
+            return [names.get(int(b)) or str(b) for b in book_ids]
 
         def _on_context_menu(self, pos):
             view = getattr(self.books, "view", None)

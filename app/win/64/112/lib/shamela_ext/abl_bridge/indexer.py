@@ -6,6 +6,8 @@ Compatible with Shamela's embedded Python 3.7 + JPype JVM runtime.
 from __future__ import print_function
 
 import json
+from contextlib import closing
+import traceback
 import os
 from pathlib import Path
 import sqlite3
@@ -124,9 +126,8 @@ def build_initial_lucene_catalog(progress_cb=None, stop_fn=None):
     with shamela_sync._SYNC_LOCK:
         m_uri = (db_root / "master.db").resolve().as_uri() + "?mode=ro"
         b_uri = (db_root / "abl" / "bridge.db").resolve().as_uri() + "?mode=ro"
-        mcon = sqlite3.connect(m_uri, uri=True, timeout=30.0)
-        bcon = sqlite3.connect(b_uri, uri=True, timeout=30.0)
-        try:
+        with closing(sqlite3.connect(m_uri, uri=True, timeout=30)) as mcon, \
+                closing(sqlite3.connect(b_uri, uri=True, timeout=30)) as bcon:
             authors = mcon.execute(
                 "SELECT author_id, author_name, death_number, death_text FROM author ORDER BY author_id"
             ).fetchall()
@@ -143,9 +144,6 @@ def build_initial_lucene_catalog(progress_cb=None, stop_fn=None):
                     "FROM works"
                 )
             }
-        finally:
-            bcon.close()
-            mcon.close()
 
         importer = engine.Importer
         total_steps = len(authors) + len(books)
@@ -205,6 +203,7 @@ def build_initial_lucene_catalog(progress_cb=None, stop_fn=None):
                     ondisk_items.append((bid, meta_raw or ""))
             importer.commitBookMeta()
 
+            completed_stages = []
             for bid, meta_raw in ondisk_items:
                 st_db = staging_dir / "{}.db".format(bid)
                 pages = []
@@ -254,14 +253,17 @@ def build_initial_lucene_catalog(progress_cb=None, stop_fn=None):
                     lbook.commitBook()
                     importer.commitBooks()
 
-                if st_db.is_file():
-                    try:
-                        os.remove(str(st_db))
-                    except OSError:
-                        pass
+                if pages and st_db.is_file():
+                    completed_stages.append(st_db)
 
             state["books"] = start + len(batch)
             _atomic_write_json(idx_cfg, state)
+            # Keep staging data until the cursor is durable, even across a batch failure.
+            for stage in completed_stages:
+                try:
+                    stage.unlink()
+                except OSError:
+                    traceback.print_exc()
             if progress_cb:
                 progress_cb(len(authors) + state["books"], total_steps)
 
@@ -288,110 +290,73 @@ def finalize_downloaded_work(bid, staging_db_path, sids=None, refresh_ui=False):
     if not book_sqlite.is_file():
         raise RuntimeError("قاعدة صفحات الكتاب غير موجودة: {}".format(book_sqlite))
 
-    scon = sqlite3.connect(st_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0)
-    try:
-        pages = scon.execute("SELECT n, body, foot FROM pages ORDER BY n").fetchall()
-        titles = scon.execute("SELECT id, parent, title FROM toc ORDER BY id").fetchall()
-    finally:
-        scon.close()
-
-    if not pages:
-        raise RuntimeError("لا توجد صفحات صالحة للفهرسة في الكتاب {}".format(bid))
-
     with shamela_sync._SYNC_LOCK:
-        # 1. Verify page count matches database/book/<xxx>/<bid>.db
-        pcon = sqlite3.connect(book_sqlite.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0)
-        try:
-            db_page_cnt = int(pcon.execute("SELECT COUNT(*) FROM page").fetchone()[0])
-        finally:
-            pcon.close()
-        if db_page_cnt != len(pages):
-            raise RuntimeError("عدم تطابق عدد الصفحات ({} مقابل {})".format(db_page_cnt, len(pages)))
+        with closing(sqlite3.connect(st_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as scon:
+            scon.execute("BEGIN")
+            if scon.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+                raise RuntimeError("تلف في قاعدة التجهيز المرحلي")
+            total, first, last = scon.execute("SELECT count(*),min(n),max(n) FROM pages").fetchone()
+            with closing(sqlite3.connect(book_sqlite.resolve().as_uri() + "?mode=ro",
+                                         uri=True, timeout=15)) as pcon:
+                expected = pcon.execute("SELECT count(*),min(id),max(id) FROM page").fetchone()
+            if not total or first != 1 or last != total or expected != (total, first, last):
+                raise RuntimeError("عدم تطابق صفحات الكتاب مع ملف التجهيز")
 
-        # 2. Index pages & TOC into Shamela's native Lucene 10.6.1
-        engine.deleteBooks([bid])
-        lbook = engine.Book(bid)
-        for pno, body, foot in pages:
-            content = {}
-            if body:
-                content["body"] = body
-            if foot:
-                content["foot"] = foot
-            if not content:
-                content["body"] = " "
-            lbook.updatePage(int(pno), content)
-        for tid, tparent, ttitle in titles:
-            lbook.updateTitle(int(tid), {"body": ttitle, "parent": int(tparent or 0)})
-        lbook.commitBook()
-        engine.Importer.commitBooks()
+            engine.deleteBooks([bid])
+            lbook = engine.Book(bid)
+            for pno, body, foot in scon.execute("SELECT n,body,foot FROM pages ORDER BY n"):
+                content = {}
+                if body:
+                    content["body"] = body
+                if foot:
+                    content["foot"] = foot
+                lbook.updatePage(int(pno), content or {"body": " "})
+            for tid, parent, title in scon.execute("SELECT id,parent,title FROM toc ORDER BY id"):
+                lbook.updateTitle(int(tid), {"body": title, "parent": int(parent or 0)})
+            lbook.commitBook()
+            engine.Importer.commitBooks()
 
-        # 3. Mark installed in bridge.db first, then master.db + book_versions.jsonl
+        # Keep the staging file until both catalogues and Lucene have been updated.
         bpath = get_bridge_db_path()
-        bcon = sqlite3.connect(str(bpath), timeout=20.0)
-        try:
-            bcon.execute("PRAGMA busy_timeout = 15000")
-            bcon.execute(
-                "UPDATE works SET installed = 1, total_pages = ? WHERE bid = ?",
-                (len(pages), bid),
-            )
-            wrow = bcon.execute(
-                "SELECT title, authors_text, era_text, researchers_text, edition_text, "
-                "publisher_text, print_year, category_text, volumes_label, total_pages, installed "
-                "FROM works WHERE bid = ?",
-                (bid,),
-            ).fetchone()
-            bcon.commit()
-        finally:
-            bcon.close()
-
+        if not bpath.is_file():
+            raise FileNotFoundError(str(bpath))
         core = dbmanager.CoreDb()
         with masterdb.safeJournal(core.db):
-            core.cur.execute("PRAGMA busy_timeout = 15000")
-            core.cur.execute("BEGIN IMMEDIATE")
+            core.cur.execute("PRAGMA busy_timeout=15000")
+            core.cur.execute("ATTACH DATABASE ? AS abl_install", (str(bpath),))
             try:
-                core.cur.execute(
-                    "UPDATE book SET major_ondisk = 1, minor_ondisk = 0 WHERE book_id = ?",
-                    (bid,),
-                )
+                core.cur.execute("PRAGMA abl_install.journal_mode=WAL").fetchone()
+                core.cur.execute("PRAGMA abl_install.synchronous=NORMAL")
+                core.cur.execute("BEGIN IMMEDIATE")
+                core.cur.execute("CREATE INDEX IF NOT EXISTS abl_install.idx_work_install_order "
+                                 "ON works(installed,source_order)")
+                core.cur.execute("UPDATE abl_install.works SET installed=1,total_pages=? WHERE bid=?", (total, bid))
+                wrow = core.cur.execute(
+                    "SELECT title, authors_text, era_text, researchers_text, edition_text, publisher_text, "
+                    "print_year, category_text, volumes_label, total_pages, installed "
+                    "FROM abl_install.works WHERE bid=?", (bid,)).fetchone()
+                core.cur.execute("UPDATE main.book SET major_ondisk=1,minor_ondisk=0 WHERE book_id=?", (bid,))
+                mrow = core.cur.execute("SELECT book_name,book_date,main_author,group_order "
+                                        "FROM main.book WHERE book_id=?", (bid,)).fetchone()
+                if not mrow or not wrow:
+                    raise ValueError("لم يتم العثور على الكتاب في الفهرسين")
                 core.db.commit()
-            except Exception:
-                if core.db.in_transaction:
-                    core.db.rollback()
+            except BaseException:
+                core.db.rollback()
                 raise
+            finally:
+                core.cur.execute("DETACH DATABASE abl_install")
 
-        try:
-            dbmanager._book_versions_dirty = True
-            core.writeBookVersions(False)
-        except Exception:
-            pass
-
-        # Update bibliography card in Lucene BookMeta so status shows "منصّب في المكتبة"
-        if wrow:
-            try:
-                mrow = core.cur.execute(
-                    "SELECT book_name, book_date, main_author, group_order FROM book WHERE book_id = ?",
-                    (bid,),
-                ).fetchone()
-                if mrow:
-                    biblio, hint = _format_work_biblio_card(wrow)
-                    engine.Importer.addBook(
-                        {
-                            "id": bid,
-                            "name": mrow[0],
-                            "author_names": wrow[1] or "",
-                            "bibliography": biblio,
-                            "hint": hint,
-                            "date": int(mrow[1] or 99999),
-                            "author": int(mrow[2] or 0),
-                            "book_up": 0,
-                            "group": bid,
-                            "group_order": int(mrow[3] or 1),
-                        },
-                        False,
-                    )
-                    engine.Importer.commitBookMeta()
-            except Exception:
-                pass
+        dbmanager._book_versions_dirty = True
+        core.writeBookVersions(False)
+        biblio, hint = _format_work_biblio_card(wrow)
+        engine.Importer.addBook({
+            "id": bid, "name": mrow[0], "author_names": wrow[1] or "",
+            "bibliography": biblio, "hint": hint, "date": int(mrow[1] or 99999),
+            "author": int(mrow[2] or 0), "book_up": 0, "group": bid,
+            "group_order": int(mrow[3] or 1),
+        }, False)
+        engine.Importer.commitBookMeta()
 
         # Evict any cached "not on disk" entry for this book
         for _c in (pagetextcache.page_text_cache, cache.BookCache, getattr(cache, "Hints", None)):
@@ -426,4 +391,4 @@ def finalize_downloaded_work(bid, staging_db_path, sids=None, refresh_ui=False):
                 except OSError:
                     pass
 
-    return len(pages)
+    return total

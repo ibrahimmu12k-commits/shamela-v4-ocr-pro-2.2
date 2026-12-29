@@ -18,8 +18,12 @@ from typing import Any
 
 from PIL import Image
 
-from nuqta.preprocess import is_page, plain, prepare
-from nuqta.text import clean, trim_loops
+try:
+    from nuqta.preprocess import is_page, plain, prepare
+    from nuqta.text import clean, trim_loops
+    _IMPORT_ERROR = None
+except (ImportError, OSError, RuntimeError) as exc:
+    _IMPORT_ERROR = str(exc)
 
 import ocr_tuning
 
@@ -64,18 +68,8 @@ def _short_path(path: Path) -> str:
     return s
 
 
-def _free_system_ram_mib() -> int:
-    if os.name != "nt":
-        return 8192
-    try:
-        status = (ctypes.c_ulonglong * 8)()
-        status[0] = ctypes.sizeof(status)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(status):
-            avail_bytes = min(int(status[2]), int(status[4]))
-            return max(0, avail_bytes // (1024 * 1024))
-    except Exception:
-        pass
-    return 8192
+def _free_system_ram_mib():
+    return ocr_tuning.available_memory_mib()
 
 
 def _query_nvidia_free_vram_mib() -> tuple[int, str]:
@@ -83,7 +77,7 @@ def _query_nvidia_free_vram_mib() -> tuple[int, str]:
     if os.name != "nt":
         return 0, ""
     try:
-        smi = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe"
+        smi = Path(os.environ["SystemRoot"]) / "System32" / "nvidia-smi.exe"
         exe = str(smi) if smi.is_file() else "nvidia-smi"
         cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         out = subprocess.check_output(
@@ -191,7 +185,7 @@ def select_hardware_and_model(
 
     free_ram = _free_system_ram_mib()
     vk_devices = [] if force_cpu else detect_vulkan_devices()
-    smi_free_mib, smi_name = _query_nvidia_free_vram_mib()
+    smi_free_mib, smi_name = _query_nvidia_free_vram_mib() if vk_devices else (0, "")
 
     # Pin strictly to discrete NVIDIA GPU (Vulkan0) so layers NEVER spill onto Intel UHD iGPU (Vulkan1)!
     chosen_vk = None
@@ -263,10 +257,12 @@ def select_hardware_and_model(
 
     # Safe CPU Fallback
     use_4b_cpu = has_4b and (not has_08b or (not prefer_small and free_ram >= 5200))
+    if free_ram < (5200 if use_4b_cpu else 1850):
+        raise MemoryError("الذاكرة المتاحة غير كافية لتشغيل Nuqta")
     return {
         "backend": "cpu",
         "device": "none",
-        "device_name": smi_name or "CPU",
+        "device_name": "CPU",
         "ngl": 0,
         "n_slots": 1,
         "flash_attn": "auto",
@@ -490,8 +486,8 @@ class NuqtaVLMManager:
                     seen_att.add(att)
                     unique_attempts.append(att)
 
-            cpu_logical = os.cpu_count() or 4
-            t_gen = max(2, min(cpu_logical, int(gpu_cfg.get("vlm_threads_gen") or 6)))
+            cpu_logical = ocr_tuning.available_cpus()
+            t_gen = max(1, min(cpu_logical, int(gpu_cfg.get("vlm_threads_gen") or 6)))
             t_batch = max(t_gen, min(cpu_logical, int(gpu_cfg.get("vlm_threads_batch") or 10)))
             ctx_per_slot = max(4096, int(gpu_cfg.get("vlm_context_per_slot") or 4608))
             batch_sz = max(512, int(gpu_cfg.get("vlm_batch_size") or 2048))
@@ -966,4 +962,11 @@ def shutdown_vlm_server() -> None:
 
 
 def vlm_hardware_status() -> dict[str, Any]:
-    return _MANAGER.status_summary()
+    if ocr_tuning.cpu_only():
+        return {"available": False, "reason": "cpu_only"}
+    if _IMPORT_ERROR or not _LLAMA_SERVER_EXE.is_file():
+        return {"available": False, "reason": _IMPORT_ERROR or "llama-server missing"}
+    try:
+        return _MANAGER.status_summary()
+    except (OSError, MemoryError, ValueError) as exc:
+        return {"available": False, "reason": str(exc)}

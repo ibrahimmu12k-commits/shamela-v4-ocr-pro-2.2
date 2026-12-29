@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Ahlulbayt Library (ABLibrary v4) Unified Multi-Volume Catalog Builder & Online Downloader.
 
-Runs on D:\\shamela-v4-ocr-pro\\ext_runtime\\python\\python.exe (Python 3.12 + zstandard).
+Runs in the portable ext_runtime (Python 3.12 + zstandard).
 Provides:
   1. build-catalog : Purges old Shamela (<500,000) books, preserves user personal books (>=500,000),
                      unifies multi-volume ABLibrary works into single unified Shamela books,
@@ -13,6 +13,7 @@ Provides:
                      and streams JSON progress events over stdout.
 """
 import argparse
+from contextlib import closing
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
@@ -33,7 +34,7 @@ import uuid
 import zstandard
 
 HOME_DEFAULT = Path(__file__).resolve().parents[2]
-ABL_SOURCE_DEFAULT = Path(r"C:\Program Files\ABLibrary\backend")
+ABL_SOURCE_DEFAULT = Path(os.environ.get("ProgramFiles", HOME_DEFAULT)) / "ABLibrary" / "backend"
 DOWNLOAD_BASE_URL = "https://grpc.ablibrary.net/download"
 USER_AGENT = "ABLibrary/4.56.4 (Windows NT 10.0; Win64; x64)"
 
@@ -76,6 +77,7 @@ CREATE TABLE IF NOT EXISTS work_volumes (
     PRIMARY KEY (bid, vol_index)
 );
 CREATE INDEX IF NOT EXISTS idx_work_volumes_sid ON work_volumes(sid);
+CREATE INDEX IF NOT EXISTS idx_work_install_order ON works(installed, source_order);
 """
 
 STAGING_DDL = """
@@ -125,16 +127,13 @@ def book_db_path(db_root: Path, bid: int) -> Path:
 
 def snapshot_sqlite(src: Path, dest_dir: Path) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        p = Path(str(src) + suffix)
-        if p.exists():
-            shutil.copyfile(str(p), str(dest_dir / p.name))
+    # A filesystem copy can mix pages and WAL frames from different generations.
     dst = dest_dir / src.name
-    con = sqlite3.connect(str(dst), timeout=30.0)
-    try:
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        con.close()
+    with closing(sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as source, \
+            closing(sqlite3.connect(str(dst), timeout=30)) as target:
+        source.backup(target, pages=256)
+        if target.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+            raise RuntimeError("فشل التحقق من لقطة SQLite")
     return dst
 
 
@@ -569,8 +568,8 @@ def assemble_unified_book_dbs(db_root: Path, bid: int, vol_extracted: list, stag
         tmp_st = staging_path.with_name(f".{staging_path.name}.tmp-{uuid.uuid4().hex}")
         scon = sqlite3.connect(str(tmp_st))
         try:
-            scon.execute("PRAGMA journal_mode = OFF")
-            scon.execute("PRAGMA synchronous = OFF")
+            scon.execute("PRAGMA journal_mode = DELETE")
+            scon.execute("PRAGMA synchronous = FULL")
             scon.executescript("BEGIN;" + STAGING_DDL)
             scon.executemany(
                 "INSERT INTO pages VALUES (?, ?, ?, ?, ?)",
@@ -754,12 +753,13 @@ def cmd_build_catalog(home: Path, abl_src: Path):
     abl_dir.mkdir(parents=True, exist_ok=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
-    bcon = sqlite3.connect(str(bridge_db))
+    bcon = sqlite3.connect(str(bridge_db), timeout=30)
     mcon = sqlite3.connect(str(master_db), timeout=30.0)
     preinstalled_count = 0
     try:
-        bcon.execute("PRAGMA journal_mode = DELETE")
-        bcon.execute("PRAGMA synchronous = FULL")
+        bcon.execute("PRAGMA journal_mode = WAL")
+        bcon.execute("PRAGMA synchronous = NORMAL")
+        bcon.execute("PRAGMA foreign_keys = ON")
         bcon.executescript("BEGIN;" + BRIDGE_DDL)
 
         mcon.execute("PRAGMA journal_mode = DELETE")
@@ -828,6 +828,7 @@ def cmd_build_catalog(home: Path, abl_src: Path):
                     is_installed = 1
                     preinstalled_count += 1
                 except Exception:
+                    traceback.print_exc()
                     is_installed = 0
 
             meta_dict = {
@@ -927,7 +928,8 @@ def cmd_build_catalog(home: Path, abl_src: Path):
             try:
                 vc.execute("VACUUM")
                 chk = vc.execute("PRAGMA integrity_check(1)").fetchone()
-                assert chk and chk[0] == "ok", f"Integrity failed for {db_p}"
+                if not chk or chk[0] != "ok":
+                    raise RuntimeError(f"Integrity failed for {db_p}")
             finally:
                 vc.close()
 

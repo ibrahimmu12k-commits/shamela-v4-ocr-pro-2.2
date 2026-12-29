@@ -25,8 +25,6 @@ import numpy as np
 from PIL import Image
 from rapidfuzz.distance import Levenshtein as Lev
 
-from nuqta.ocr import has_ink
-from nuqta.text import counting_sequence, looped
 
 # Canonical relative order among Arabic combining marks on a single base letter:
 # Shadda (0x0651) comes BEFORE vowel harakat (Fatha/Damma/Kasra/Tanwin/Superscript Alef),
@@ -205,6 +203,51 @@ def detect_ghost_ornaments(
     return False, ""
 
 
+def mark_side_notes(lines, width, height):
+    """Require a separate narrow column, repeated alignment and smaller type."""
+    eligible = [ln for ln in lines if ln.get("role") in ("body", "page")
+                and 0.10 * height < ln["pixels"][1] < 0.88 * height]
+    body = [ln["pixels"] for ln in eligible if ln["pixels"][2] - ln["pixels"][0] >= width * 0.48]
+    if len(body) < 5:
+        return 0
+    size = statistics.median(b - y for x, y, r, b in body)
+    count = 0
+    for right in (True, False):
+        # Use outermost body edges to avoid treating indented verse as marginalia.
+        edge = max(b[2] for b in body) if right else min(b[0] for b in body)
+        candidates = []
+        for line in eligible:
+            x, y, r, b = line["pixels"]
+            gap = x - edge if right else edge - r
+            if gap < 0.018 * width or r - x > 0.20 * width or b - y > 0.85 * size:
+                continue
+            if any(top < b and bottom > y for _, top, _, bottom in body):
+                candidates.append(line)
+        if len(candidates) >= 2:
+            for line in candidates:
+                line.update(role="margin", needs_review=True)
+            count += len(candidates)
+    return count
+
+
+def compare_cpu_line(line, candidate, confidence):
+    """Use independent OCR only to repair visibly broken lines. Preserve all printed marks."""
+    text = canonicalize_arabic_marks(candidate.strip())
+    old = line["text"]
+    if not text or "\ufffd" in text or "\n" in text or not re.search("[ء-ي]", text):
+        return
+    if text == old:
+        line["cpu_agreement"] = True
+        return
+    line["needs_review"] = True
+    line["cpu_alternative"] = text
+    broken = not old.strip() or "\ufffd" in old
+    if (broken and confidence >= 88 and confidence > line["confidence"] + 8
+            and not any(unicodedata.combining(c) for c in old)
+            and (not old.strip() or Lev.normalized_distance(text, old) <= 0.25)):
+        line.update(ocr_first=old, text=text, decision="tesseract-line", confidence=confidence)
+
+
 def classify_page_complexity(
     *,
     mode: str,
@@ -216,15 +259,19 @@ def classify_page_complexity(
     """Decide whether a page uses pure Waraqa ONNX, Selective Line VLM rescue, or Full-Page Nuqta-4B VLM.
 
     Modes:
-    - `cpu_fast` / `fast`: strictly `waraqa_only` (CPU fast path, zero VLM calls).
+    - `cpu_fast` / `fast`: bounded CPU line checks without VLM.
     - `vlm_max`: strictly `vlm_full_page` (`Nuqta-4B VLM` for every non-digital page).
     - `smart_hybrid` / `auto` / `heritage` / `ocr`: adaptive visual & confidence arbitration!
     """
     if mode in ("cpu_fast", "fast"):
+        weak = [i for i, line in enumerate(waraqa_lines)
+                if not line.get("text", "").strip() or "\ufffd" in line["text"]
+                or float(line.get("confidence") or 0) < 72]
+        weak.sort(key=lambda i: float(waraqa_lines[i].get("confidence") or 0))
         return {
-            "decision": "waraqa_only",
+            "decision": "cpu_line_check" if weak else "waraqa_only",
             "reasons": ["cpu_fast_mode"],
-            "rescue_line_indices": [],
+            "rescue_line_indices": weak[:3],
         }
 
     if mode == "vlm_max":
@@ -338,6 +385,9 @@ def is_vlm_sane(
     is_line_crop: bool = False,
 ) -> tuple[bool, str]:
     """Strict Zero-Hallucination Guard for VLM output."""
+    from nuqta.ocr import has_ink
+    from nuqta.text import counting_sequence, looped
+
     txt = (vlm_text or "").strip()
     if not txt:
         if has_ink(crop_image):

@@ -22,6 +22,7 @@ import queue
 import re
 import sys
 import threading
+import tempfile
 
 # Enforce strict 100% runtime isolation at startup: ONLY allow paths inside ext_runtime!
 _EXT_RUNTIME_ROOT = os.path.abspath(str(Path(__file__).resolve().parent.parent)).lower()
@@ -34,6 +35,11 @@ for _req_sub in ("src", "ocr_core"):
     _req_p = os.path.join(os.path.abspath(str(Path(__file__).resolve().parent.parent)), _req_sub)
     if _req_p not in sys.path:
         sys.path.insert(0, _req_p)
+
+# Limit nested OpenMP before importing the native recognizers.
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 import manuscript_detector
 import ocr_arbitrate
@@ -71,9 +77,11 @@ def split_body_and_footnotes(result: dict) -> tuple[str, str]:
     regions = result.get("regions") or []
 
     # 1. Structured region roles (`notes` vs `body`/`header`/`right`/`left`/`page`)
-    if result.get("region_offsets") != "alternative" and regions and any(r.get("role") == "notes" for r in regions):
-        body_lines = [r["text"] for r in regions if r.get("role") != "notes" and r.get("text")]
-        foot_lines = [r["text"] for r in regions if r.get("role") == "notes" and r.get("text")]
+    note_roles = ("notes", "margin")
+    if (result.get("region_offsets") != "alternative" and regions
+            and any(r.get("role") in note_roles and r.get("text") for r in regions)):
+        body_lines = [r["text"] for r in regions if r.get("role") not in note_roles and r.get("text")]
+        foot_lines = [r["text"] for r in regions if r.get("role") in note_roles and r.get("text")]
         def normalize(parts):
             return ocr_arbitrate.canonicalize_arabic_marks("\n".join(parts).replace("\u00a0", " "))
         return normalize(body_lines).rstrip(), normalize(foot_lines).strip()
@@ -101,27 +109,27 @@ def _engine_bucket(res: dict) -> str:
     if tier in ("skipped_manuscript", "blank", "error", "ocr"):
         return tier
     if tier in ("qalam", "pdf"):
-        return "qalam"
+        return tier
     if tier in ("nuqta_vlm", "hybrid_vlm"):
         return "vlm"
     return "waraqa"
 
 
 def _hardware_display_info(mode: str = "smart_hybrid") -> dict:
-    st = vlm_local.vlm_hardware_status()
     tuning = ocr_tuning.get_config()
     ms_enabled = bool((tuning.get("manuscript_filter") or {}).get("enabled", True))
-    if mode in ("cpu_fast", "fast"):
+    if ocr_tuning.cpu_only(mode):
         return {
             "accelerator": "CPU",
             "label_ar": "CPU متعدد الأنوية فقط (الوضع الاقتصادي السريع — Qalam + Waraqa)",
-            "vlm_available": bool(st.get("available")),
+            "vlm_available": False,
             "device": "CPU",
-            "device_name": st.get("device_name") or "CPU",
-            "vlm_model": st.get("model_name"),
+            "device_name": "CPU",
+            "vlm_model": None,
             "n_slots": 1,
             "manuscript_filter_enabled": ms_enabled,
         }
+    st = vlm_local.vlm_hardware_status()
     backend = st.get("backend") or "cpu"
     dev_name = st.get("device_name") or st.get("device") or "CPU"
     n_slots = int(st.get("n_slots") or 1)
@@ -141,7 +149,8 @@ def _hardware_display_info(mode: str = "smart_hybrid") -> dict:
         }
     return {
         "accelerator": "CPU",
-        "label_ar": f"وضع المعالج CPU ({st.get('model_name', 'Nuqta')})",
+        "label_ar": "وضع المعالج CPU ({})".format(st.get("model_name") or "Qalam + Waraqa / Tesseract"),
+        "vlm_reason": st.get("reason"),
         "vlm_available": bool(st.get("available")),
         "device": "CPU",
         "device_name": dev_name,
@@ -169,7 +178,7 @@ def _resolve_skip_manuscripts_flag(cli_val: str, job_options: dict | None = None
     return bool((ocr_tuning.get_config().get("manuscript_filter") or {}).get("enabled", True))
 
 
-def cmd_self_check(deep_vlm: bool = False, quick: bool = False) -> int:
+def cmd_self_check(deep_vlm: bool = False, quick: bool = False, mode: str = "smart_hybrid") -> int:
     ext_root = os.path.abspath(str(Path(__file__).resolve().parent.parent)).lower()
     leaked = [
         p
@@ -186,28 +195,40 @@ def cmd_self_check(deep_vlm: bool = False, quick: bool = False) -> int:
         )
     ]
 
+    import importlib.util
+    issues = {}
     qalam_file = ""
-    if quick:
-        import importlib.util
-        q_spec = importlib.util.find_spec("qalam")
-        qalam_ok = q_spec is not None
-        qalam_file = (q_spec.origin or "") if q_spec is not None else ""
-    else:
-        import qalam
-        qalam_ok = hasattr(qalam, "Document")
-        qalam_file = os.path.abspath(qalam.__file__)
+    qalam_ok = waraqa_ok = False
+    waraqa_version = "quick-check" if quick else "unknown"
+    try:
+        spec = importlib.util.find_spec("qalam")
+        qalam_file = (spec.origin or "") if spec else ""
+        qalam_ok = bool(spec) and (quick or hasattr(__import__("qalam"), "Document"))
+    except (ImportError, OSError, ValueError) as exc:
+        issues["qalam"] = str(exc)
+    try:
+        if quick and not deep_vlm:
+            waraqa_ok = (all((turath.MODELS / f).is_file() for f in ("v1.onnx", "lines.onnx"))
+                         and importlib.util.find_spec("onnxruntime") is not None)
+        else:
+            reader = turath.model()
+            waraqa_ok = hasattr(reader, "recognize")
+            waraqa_version = getattr(reader, "version", "unknown")
+    except Exception as exc:
+        issues["waraqa"] = str(exc)
+    tess_ok = ((pdfengine._DATA / "ara.traineddata").is_file()
+               and importlib.util.find_spec("tesserocr") is not None)
+    if tess_ok and not quick:
+        try:
+            import tesserocr
+            with tesserocr.PyTessBaseAPI(path=str(pdfengine._DATA), lang="ara"):
+                pass
+        except Exception as exc:
+            tess_ok = False
+            issues["tesseract"] = str(exc)
 
-    if quick and not deep_vlm:
-        turath_models_dir = Path(ext_root) / "ocr_core" / "models" / "turath"
-        waraqa_ok = (turath_models_dir / "v1.onnx").is_file() and (turath_models_dir / "lines.onnx").is_file()
-        waraqa_version = "quick-check"
-    else:
-        reader = turath.model()
-        waraqa_ok = reader is not None and hasattr(reader, "recognize")
-        waraqa_version = getattr(reader, "version", "unknown")
-
-    vk_devices = vlm_local.detect_vulkan_devices()
-    vlm_prof = vlm_local.select_hardware_and_model()
+    vlm_prof = vlm_local.vlm_hardware_status()
+    vk_devices = vlm_local.detect_vulkan_devices() if vlm_prof.get("available") else []
     nuqta_4b_ok = vlm_local.MODEL_4B_GGUF.is_file() and vlm_local.MMPROJ_4B_GGUF.is_file()
     nuqta_08b_ok = vlm_local.MODEL_08B_GGUF.is_file() and vlm_local.MMPROJ_08B_GGUF.is_file()
     llama_exe_ok = vlm_local._LLAMA_SERVER_EXE.is_file()
@@ -216,23 +237,20 @@ def cmd_self_check(deep_vlm: bool = False, quick: bool = False) -> int:
     vlm_live_health = None
     if deep_vlm:
         try:
+            if not vlm_prof.get("available"):
+                raise RuntimeError(vlm_prof.get("reason") or "Nuqta unavailable")
             mgr = vlm_local.get_manager()
             mgr._ensure_started()
             vlm_live_health = mgr._health_ok()
+        except Exception as exc:
+            vlm_live_health = False
+            issues["vlm"] = str(exc)
         finally:
             vlm_local.shutdown_vlm_server()
 
-    sig = "quick" if (quick and not deep_vlm) else turath.signature("smart_hybrid", "ara")
-    hw = _hardware_display_info("smart_hybrid")
-
-    all_ok = (
-        len(leaked) == 0
-        and qalam_ok
-        and waraqa_ok
-        and nuqta_4b_ok
-        and llama_exe_ok
-        and (vlm_live_health is not False)
-    )
+    sig = "quick" if (quick and not deep_vlm) else turath.signature(mode, "ara")
+    hw = _hardware_display_info(mode)
+    all_ok = not leaked and (waraqa_ok or tess_ok) and vlm_live_health is not False
 
     emit({
         "event": "self_check",
@@ -249,6 +267,8 @@ def cmd_self_check(deep_vlm: bool = False, quick: bool = False) -> int:
         "leaked_paths": leaked,
         "engines": {
             "qalam_ready": qalam_ok,
+            "tesseract_ready": tess_ok,
+            "errors": issues,
             "waraqa_ready": waraqa_ok,
             "waraqa_version": waraqa_version,
             "llama_server_ready": llama_exe_ok,
@@ -283,25 +303,33 @@ def cmd_extract_pages(
     out_json: Path | None,
     skip_manuscripts_cli: str = "auto",
 ) -> int:
+    stream = None
     try:
         skip_ms = _resolve_skip_manuscripts_flag(skip_manuscripts_cli)
         total = pdfengine.count(pdf_path)
         if pages_spec == "all":
-            numbers = list(range(1, total + 1))
+            numbers = range(1, total + 1)
         else:
             numbers = []
             for part in pages_spec.split(","):
                 part = part.strip()
                 if "-" in part:
                     a, b = part.split("-", 1)
-                    numbers.extend(range(int(a), int(b) + 1))
+                    numbers.extend(range(max(1, int(a)), min(total, int(b)) + 1))
                 elif part:
                     numbers.append(int(part))
-        numbers = [n for n in numbers if 1 <= n <= total]
-        out_pages = {}
+            numbers = list(dict.fromkeys(n for n in numbers if 1 <= n <= total))
+        if out_json:
+            if out_json.resolve() == pdf_path.resolve():
+                raise ValueError("ملف المخرجات يطابق المصدر")
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                                 dir=out_json.parent, prefix=".shamela-")
+            stream.write('{"pages":{')
         counts = {"qalam": 0, "waraqa": 0, "vlm": 0, "skipped_manuscript": 0}
         hw = _hardware_display_info(mode)
 
+        extracted_count = 0
         for n, res in pdfengine.extract_batch(pdf_path, numbers, mode=mode, lang="ara", skip_manuscripts=skip_ms):
             clean_txt = ocr_arbitrate.canonicalize_arabic_marks((res.get("text") or "").replace("\u00a0", " "))
             res["text"] = clean_txt
@@ -309,24 +337,29 @@ def cmd_extract_pages(
             bucket = _engine_bucket(res)
             counts[bucket] = counts.get(bucket, 0) + 1
 
-            out_pages[str(n)] = {
-                "page": n,
-                "text": clean_txt,
-                "body": body,
-                "foot": foot,
-                "method": res.get("method", "ocr"),
-                "engine_tier": res.get("engine_tier", res.get("method", "ocr")),
-                "model": res.get("model"),
-                "provider": res.get("provider"),
-                "confidence": res.get("confidence"),
-                "manuscript_filter": res.get("manuscript_filter"),
-                "ghost_ornaments_filtered": res.get("ghost_ornaments_filtered", 0),
-                "vlm_rescued_lines": res.get("vlm_rescued_lines", 0),
-                "flags": res.get("flags", []),
-                "review_queue": res.get("review_queue", []),
-                "arbitration": res.get("arbitration"),
-                "seconds": res.get("seconds"),
-            }
+            extracted_count += 1
+            if stream:
+                if extracted_count > 1:
+                    stream.write(",")
+                stream.write(json.dumps(str(n)) + ":")
+                json.dump({
+                    "page": n,
+                    "text": clean_txt,
+                    "body": body,
+                    "foot": foot,
+                    "method": res.get("method", "ocr"),
+                    "engine_tier": res.get("engine_tier", res.get("method", "ocr")),
+                    "model": res.get("model"),
+                    "provider": res.get("provider"),
+                    "confidence": res.get("confidence"),
+                    "manuscript_filter": res.get("manuscript_filter"),
+                    "ghost_ornaments_filtered": res.get("ghost_ornaments_filtered", 0),
+                    "vlm_rescued_lines": res.get("vlm_rescued_lines", 0),
+                    "flags": res.get("flags", []),
+                    "review_queue": res.get("review_queue", []),
+                    "arbitration": res.get("arbitration"),
+                    "seconds": res.get("seconds"),
+                }, stream, ensure_ascii=False)
             emit({
                 "event": "page_done",
                 "page": n,
@@ -339,30 +372,21 @@ def cmd_extract_pages(
                 "hardware": hw["accelerator"],
             })
 
-        if out_json:
-            out_json.parent.mkdir(parents=True, exist_ok=True)
-            out_json.write_text(
-                json.dumps(
-                    {
-                        "pdf": str(pdf_path),
-                        "mode": mode,
-                        "skip_manuscripts": skip_ms,
-                        "hardware": hw,
-                        "engine_counts": counts,
-                        "total_pages": total,
-                        "pages": out_pages,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
+        if stream:
+            summary = {"pdf": str(pdf_path), "mode": mode, "skip_manuscripts": skip_ms, "hardware": hw,
+                       "engine_counts": counts, "total_pages": total}
+            stream.write("}," + json.dumps(summary, ensure_ascii=False)[1:])
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(stream.name, out_json)
+            stream = None
         if counts.get("error"):
             emit({"event": "error", "message": "تعذرت قراءة بعض الصفحات", "engine_counts": counts})
             return 2
         emit({
             "event": "completed",
-            "extracted_count": len(out_pages),
+            "extracted_count": extracted_count,
             "total_pages": total,
             "engine_counts": counts,
             "skipped_manuscript_pages": counts["skipped_manuscript"],
@@ -370,6 +394,9 @@ def cmd_extract_pages(
         })
         return 0
     finally:
+        if stream:
+            stream.close()
+            Path(stream.name).unlink(missing_ok=True)
         vlm_local.shutdown_vlm_server()
         qalam_bridge.clear_cache()
         manuscript_detector.clear_document_context(pdf_path)
@@ -425,11 +452,14 @@ def _run_single_job_core(
                 parsed = json.loads(raw_opts)
                 if isinstance(parsed, dict):
                     job_opts = parsed
-            except Exception:
-                job_opts = {}
+            except ValueError as exc:
+                raise ValueError("خيارات مهمة التحويل تالفة") from exc
 
         skip_ms = _resolve_skip_manuscripts_flag(skip_manuscripts_cli, job_opts)
         mode = job.get("ocr_mode") or "smart_hybrid"
+        if ocr_tuning.cpu_only(mode):
+            vlm_local.shutdown_vlm_server()
+            mode = "cpu_fast" if mode != "fast" else mode
         hw = _hardware_display_info(mode)
         tuning_cfg = ocr_tuning.get_config()
         use_async_writer = bool((tuning_cfg.get("gpu_acceleration") or {}).get("async_db_writer", True))
@@ -482,7 +512,7 @@ def _run_single_job_core(
         if stop_file and stop_file.exists():
             pending = []
 
-        def _persist_one_page(page_no: int, res: dict) -> None:
+        def _persist_one_page(page_no: int, res: dict, writer=None) -> None:
             nonlocal processed_now
             clean_full = ocr_arbitrate.canonicalize_arabic_marks((res.get("text") or "").replace("\u00a0", " "))
             res["text"] = clean_full
@@ -518,6 +548,7 @@ def _run_single_job_core(
                 )
             )
             store.save_layer2_page_checkpoint(
+                writer=writer,
                 proposals=proposals,
                 job_id=job_id,
                 book_uid=book_uid,
@@ -558,25 +589,24 @@ def _run_single_job_core(
                 "provider": res.get("provider"),
             })
 
-        write_q: "queue.Queue[tuple[int, dict] | None]" = queue.Queue(maxsize=8)
+        write_q: "queue.Queue[tuple[int, dict] | None]" = queue.Queue(maxsize=min(8, 2 * pdfengine.worker_limit(mode)))
         writer_thread: threading.Thread | None = None
 
         if use_async_writer and pending:
             def _db_writer_loop() -> None:
-                while True:
-                    item = write_q.get()
-                    try:
-                        if item is None:
-                            return
-                        if writer_errors:
-                            continue
-                        p_no, p_res = item
-                        _persist_one_page(p_no, p_res)
-                    except BaseException as exc:
-                        writer_errors.append(exc)
-                        stop_evt.set()
-                    finally:
-                        write_q.task_done()
+                # Always drain the queue on failure so a producer cannot deadlock on put().
+                try:
+                    with store.checkpoint_writer() as writer:
+                        while True:
+                            item = write_q.get()
+                            if item is None:
+                                return
+                            _persist_one_page(*item, writer=writer)
+                except BaseException as exc:
+                    writer_errors.append(exc)
+                    stop_evt.set()
+                    while write_q.get() is not None:
+                        continue
 
             writer_thread = threading.Thread(target=_db_writer_loop, name="ocr-db-writer", daemon=True)
             writer_thread.start()
@@ -607,6 +637,9 @@ def _run_single_job_core(
                         break
 
                     if writer_thread is not None:
+                        # Never retain full page images or unneeded word/alternative arrays in the queue.
+                        for key in ("words", "alternatives", "review", "geometry"):
+                            res.pop(key, None)
                         write_q.put((page_no, res))
                     else:
                         _persist_one_page(page_no, res)
@@ -679,8 +712,9 @@ def _run_single_job_core(
         try:
             store = layers_store.LayersStore(db_path)
             store.update_job_status(job_id, "failed", error=str(exc)[:300])
-        except Exception:
-            pass
+        except Exception as db_exc:
+            emit({"event": "error", "job_id": job_id, "message": f"{exc} ({db_exc})"})
+            return 1, "error"
         emit({"event": "error", "job_id": job_id, "message": str(exc)})
         return 1, "error"
     finally:
@@ -822,7 +856,8 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.command == "self-check":
-        return cmd_self_check(deep_vlm=args.deep_vlm, quick=args.quick)
+        ocr_tuning.active_mode.set(args.mode)
+        return cmd_self_check(deep_vlm=args.deep_vlm, quick=args.quick, mode=args.mode)
     if args.command == "extract-pages":
         return cmd_extract_pages(
             Path(args.pdf),

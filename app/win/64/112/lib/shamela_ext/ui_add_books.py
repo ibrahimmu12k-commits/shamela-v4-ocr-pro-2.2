@@ -194,7 +194,7 @@ def _read_skip_manuscripts_default():
     p = _tuning_json_path()
     if os.path.isfile(p):
         try:
-            with io.open(p, "r", encoding="utf-8") as f:
+            with io.open(p, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             ms = data.get("manuscript_filter") or {}
             if "enabled" in ms:
@@ -211,7 +211,7 @@ def _persist_skip_manuscripts_setting(enabled):
     try:
         data = {}
         if os.path.isfile(p):
-            with io.open(p, "r", encoding="utf-8") as f:
+            with io.open(p, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
                 if isinstance(loaded, dict):
                     data = loaded
@@ -363,6 +363,7 @@ def _run_worker_events(cmd, stop_file):
 
 
 class _WorkerSignals(QObject):
+    prepared = Signal(str, int, str)
     progress = Signal(int, str)
     finished_ok = Signal(dict)
     failed = Signal(str)
@@ -675,7 +676,7 @@ class AddBooksDialog(customs.CustomDialog):
         grid.addWidget(self.cmb_imp_ocr_mode, 2, 1, 1, 4)
 
         self.chk_imp_skip_ms = QCheckBox(
-            "تجاوز صفحات صور المخطوطات التوثيقية تلقائياً (مع حماية الصفحات المطبوعة والزخرفية 100%)"
+            "تجاوز صفحات صور المخطوطات التوثيقية تلقائياً"
         )
         self.chk_imp_skip_ms.setChecked(self._skip_ms_default)
         self.chk_imp_skip_ms.toggled.connect(self._on_skip_ms_toggled)
@@ -790,7 +791,7 @@ class AddBooksDialog(customs.CustomDialog):
         grid.addWidget(self.cmb_batch_ocr_mode, 2, 1, 1, 4)
 
         self.chk_batch_skip_ms = QCheckBox(
-            "تجاوز صفحات صور المخطوطات التوثيقية تلقائياً (مع حماية الصفحات المطبوعة والزخرفية 100%)"
+            "تجاوز صفحات صور المخطوطات التوثيقية تلقائياً"
         )
         self.chk_batch_skip_ms.setChecked(self._skip_ms_default)
         self.chk_batch_skip_ms.toggled.connect(self._on_skip_ms_toggled)
@@ -921,10 +922,13 @@ class AddBooksDialog(customs.CustomDialog):
         grid.addWidget(QLabel("دقة التحويل:"), 2, 0)
         self.cmb_conv_ocr_mode = QComboBox()
         self._populate_ocr_mode_combo(self.cmb_conv_ocr_mode)
+        self.cmb_conv_ocr_mode.blockSignals(True)
+        self.cmb_conv_ocr_mode.setCurrentIndex(self.cmb_conv_ocr_mode.findData("cpu_fast"))
+        self.cmb_conv_ocr_mode.blockSignals(False)
         grid.addWidget(self.cmb_conv_ocr_mode, 2, 1, 1, 2)
 
         self.chk_conv_skip_ms = QCheckBox(
-            "تجاوز صفحات صور المخطوطات التوثيقية تلقائياً (مع حماية الصفحات المطبوعة والزخرفية 100%)"
+            "تجاوز صفحات صور المخطوطات التوثيقية تلقائياً"
         )
         self.chk_conv_skip_ms.setChecked(self._skip_ms_default)
         self.chk_conv_skip_ms.toggled.connect(self._on_skip_ms_toggled)
@@ -938,7 +942,7 @@ class AddBooksDialog(customs.CustomDialog):
         lay.addWidget(self.prog_conv)
 
         self.lbl_conv_status = QLabel(
-            "يحوّل الملفات النصية والمصورة والمختلطة والكتب المشكّلة بأقصى تسريع متوازٍ للبطاقة الرسومية مع تخطي لوحات المخطوطات التوثيقية ودعم الاستئناف الذري."
+            "يُستخرج النص الرقمي مباشرةً وتُقرأ الصفحات المصوّرة وفق وضع التحويل المحدد. يمكنك إيقاف التحويل واستئنافه من آخر صفحة محفوظة."
         )
         self.lbl_conv_status.setWordWrap(True)
         lay.addWidget(self.lbl_conv_status)
@@ -967,7 +971,7 @@ class AddBooksDialog(customs.CustomDialog):
         if idx == 1:
             return str(self.cmb_batch_ocr_mode.currentData() or "smart_hybrid")
         if idx == 2:
-            return str(self.cmb_conv_ocr_mode.currentData() or "smart_hybrid")
+            return str(self.cmb_conv_ocr_mode.currentData() or "cpu_fast")
         return str(self.cmb_imp_ocr_mode.currentData() or "smart_hybrid")
 
     def _refresh_hw_banner(self, *_args):
@@ -986,8 +990,10 @@ class AddBooksDialog(customs.CustomDialog):
         n_slots = int(prof.get("n_slots") or hw.get("n_slots") or 1)
         slots_txt = "قناتان متوازيتان 2× Slots + FlashAttn" if n_slots >= 2 else "FlashAttn Turbo"
 
-        if mode == "cpu_fast":
-            txt = "حالة محرك التحويل: المسار الاقتصادي (Qalam + Waraqa)" + ms_badge
+        if not self._hw_info.get("ok", True):
+            txt = "تعذر التحقق من جاهزية محركات التحويل — " + str(self._hw_info.get("error") or engines.get("errors"))
+        elif mode == "cpu_fast":
+            txt = "حالة محرك التحويل: CPU فقط (Qalam + Waraqa / Tesseract)" + ms_badge
         elif hw.get("accelerator") == "GPU_VULKAN":
             txt = "التسريع المتوقع للتحويل عبر Vulkan ({} • {}) • النموذج: {}{}".format(
                 hw.get("device_name") or prof.get("device") or "Vulkan0",
@@ -995,7 +1001,7 @@ class AddBooksDialog(customs.CustomDialog):
                 prof.get("model_name") or "Nuqta-Arabic-OCR-4B",
                 ms_badge,
             )
-        elif engines.get("nuqta_4b_gguf_ready") or engines.get("nuqta_08b_gguf_ready"):
+        elif hw.get("vlm_available"):
             txt = "حالة محرك التحويل: وضع المعالج CPU ({}) • Qalam + Waraqa جاهزة محلياً{}".format(
                 prof.get("model_name") or "Nuqta-OCR",
                 ms_badge,
@@ -1045,8 +1051,9 @@ class AddBooksDialog(customs.CustomDialog):
                         if data.get("event") == "self_check":
                             sig.probed.emit(data)
                             return
-            except Exception:
-                pass
+                raise RuntimeError("لم تصل نتيجة فحص المحركات")
+            except Exception as exc:
+                sig.probed.emit({"ok": False, "error": str(exc)})
 
         t = threading.Thread(target=_probe, name="shamela-ext-hw-probe", daemon=True)
         t.start()
@@ -1912,44 +1919,16 @@ class AddBooksDialog(customs.CustomDialog):
         if not out_txt.lower().endswith(".txt"):
             customs.customMessage("تنبيه", "اختر ملفاً مستقلاً بامتداد .txt")
             return
-        selected_mode = str(self.cmb_conv_ocr_mode.currentData() or "smart_hybrid")
+        selected_mode = str(self.cmb_conv_ocr_mode.currentData() or "cpu_fast")
         skip_ms = bool(self.chk_conv_skip_ms.isChecked())
-        try:
-            title = os.path.splitext(os.path.basename(pdf_path))[0]
-            src, _reused = self.store.register_layer1_source(
-                book_title=title,
-                source_type="pdf_to_txt_only",
-                pdf_path=pdf_path,
-                allow_reuse_for_conversion=True,
-                conversion_mode=selected_mode,
-                skip_manuscripts=skip_ms,
-            )
-            book_uid = src["book_uid"]
-            self._last_conv_uid = book_uid
-            self._last_conv_txt = out_txt
-            job = self.store.create_or_resume_job(
-                book_uid,
-                job_kind="pdf_to_txt",
-                ocr_mode=selected_mode,
-                out_txt_path=out_txt,
-                job_options={"skip_manuscripts": skip_ms, "release": "1.4"},
-            )
-        except Exception as exc:
-            customs.customMessage("خطأ", str(exc))
-            return
-
-        self._stop_file = os.path.join(self.store.vault_dir, book_uid, "pause.flag")
-        try:
-            if os.path.exists(self._stop_file):
-                os.remove(self._stop_file)
-        except OSError as exc:
-            customs.customMessage("تعذر الاستئناف", str(exc))
-            return
+        self._stop_file = None
         self._running = True
 
         self._set_busy_controls_locked(True)
-        self.btn_conv_pause.setEnabled(True)
+        self.btn_conv_pause.setEnabled(False)
         self.btn_conv_review.setEnabled(False)
+        self.lbl_conv_status.setText("جارٍ التحقق من الملف وتجهيز نقطة الاستئناف…")
+        self.prog_conv.setValue(0)
 
         sig = _WorkerSignals(self)
         sig.progress.connect(lambda pct, msg: (self.prog_conv.setValue(pct), self.lbl_conv_status.setText(msg)))
@@ -1993,7 +1972,35 @@ class AddBooksDialog(customs.CustomDialog):
         sig.paused.connect(on_paused)
         sig.failed.connect(on_fail)
         self._conv_sig = sig
-        self._run_ocr_subprocess(job["job_id"], self._stop_file, sig, skip_manuscripts=skip_ms)
+        store = self.store
+
+        def prepared(uid, job_id, stop):
+            self._last_conv_uid = uid
+            self._last_conv_txt = out_txt
+            self._stop_file = stop
+            self.btn_conv_pause.setEnabled(True)
+            self._run_ocr_subprocess(job_id, stop, sig, skip_manuscripts=skip_ms)
+
+        sig.prepared.connect(prepared, Qt.QueuedConnection)
+
+        def prepare():
+            try:
+                src, _ = store.register_layer1_source(
+                    book_title=os.path.splitext(os.path.basename(pdf_path))[0],
+                    source_type="pdf_to_txt_only", pdf_path=pdf_path, allow_reuse_for_conversion=True,
+                    conversion_mode=selected_mode, skip_manuscripts=skip_ms)
+                uid = src["book_uid"]
+                job = store.create_or_resume_job(
+                    uid, job_kind="pdf_to_txt", ocr_mode=selected_mode, out_txt_path=out_txt,
+                    job_options={"skip_manuscripts": skip_ms, "release": "cpu-2"})
+                stop = os.path.join(store.vault_dir, uid, "pause.flag")
+                if os.path.exists(stop):
+                    os.remove(stop)
+                sig.prepared.emit(uid, job["job_id"], stop)
+            except Exception as exc:
+                sig.failed.emit(str(exc))
+
+        threading.Thread(target=prepare, name="shamela-conversion-prepare", daemon=True).start()
 
     def _review_converted_txt(self):
         if not self._last_conv_uid:

@@ -28,24 +28,13 @@ _MAX_SIDE = 9000
 _worker = threading.local()
 
 
-def _free_ram_mib() -> int:
-    if os.name != "nt":
-        return 8192
-    try:
-        import ctypes
-        status = (ctypes.c_ulonglong * 8)()
-        status[0] = ctypes.sizeof(status)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(status):
-            avail = min(int(status[2]), int(status[4]))
-            return max(0, avail // (1024 * 1024))
-    except (AttributeError, OSError):
-        pass
-    return 8192
+_batch_lock = threading.Lock()
+_batch_document = None
 
 
 def worker_limit(mode: str = "smart_hybrid") -> int:
     """Compute optimal parallel prefetch/extraction workers to keep GPU & CPU saturated safely."""
-    return ocr_tuning.compute_optimal_prefetch_workers(mode, _free_ram_mib())
+    return ocr_tuning.compute_optimal_prefetch_workers(mode, ocr_tuning.available_memory_mib())
 
 
 def _safe_extract(path, n, mode, lang, skip_manuscripts=None):
@@ -60,20 +49,49 @@ def _safe_extract(path, n, mode, lang, skip_manuscripts=None):
         return dict(text="", method="error", flags=["فشل استخراج الصفحة " + str(exc)[:120]])
 
 
+@contextmanager
+def _shared_pdf(path):
+    with PDF_LOCK:
+        document = pdf.PdfDocument(Path(path))
+    try:
+        yield document
+    finally:
+        with PDF_LOCK:
+            document.close()
+
+
 def extract_batch(path, numbers, mode="auto", lang="ara", *, stop=None, skip_manuscripts=None):
     """Process a bounded prefetch window and yield results in page order."""
     import gc
+    import qalam_bridge
 
-    ocr_tuning.unlock_high_performance_qos()
-    prev_mode_env = os.environ.get("SHAMELA_ACTIVE_OCR_MODE")
-    os.environ["SHAMELA_ACTIVE_OCR_MODE"] = str(mode)
+    global _batch_document
+
+    # OpenCV tuning is process-wide. PDFium is shared under PDF_LOCK only.
+    with _batch_lock, _shared_pdf(path) as doc:
+        previous = hybrid.cv2.getNumThreads()
+        try:
+            with PDF_LOCK:
+                _batch_document = (os.path.abspath(path), doc)
+            yield from _ordered_pages(path, numbers, mode, lang, stop, skip_manuscripts)
+        finally:
+            with PDF_LOCK:
+                _batch_document = None
+            hybrid.cv2.setNumThreads(previous)
+            qalam_bridge.evict_document(path)
+            manuscript_detector.clear_document_context(path)
+            gc.collect()
+
+
+def _ordered_pages(path, numbers, mode, lang, stop, skip_manuscripts):
+    import gc
 
     pending = deque()
     remaining = iter(numbers)
     # OpenCV thread settings are process-wide and cannot change inside parallel regions.
     threads = ocr_tuning.get_config()["gpu_acceleration"].get("opencv_threads_per_worker", 2)
-    hybrid.cv2.setNumThreads(max(1, min(4, int(threads))))
-    limit = max(worker_limit(mode), 5) if mode in ("smart_hybrid", "auto", "vlm_max") else worker_limit(mode)
+    limit = worker_limit(mode)
+    hybrid.cv2.setNumThreads(max(1, min(4, int(threads), ocr_tuning.available_cpus() // limit)))
     processed_count = 0
 
     with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="ocr-prefetch") as pool:
@@ -97,24 +115,13 @@ def extract_batch(path, numbers, mode="auto", lang="ara", *, stop=None, skip_man
                     result = pool.submit(_safe_extract, path, n, mode, lang, skip_manuscripts).result()
                 yield n, result
                 processed_count += 1
-                if processed_count % 30 == 0:
+                if processed_count % 128 == 0:
                     gc.collect()
         finally:
             for _, future in pending:
                 future.cancel()
             # Running tasks must finish before evicting their document or mode.
             pool.shutdown(wait=True, cancel_futures=True)
-            if prev_mode_env is None:
-                os.environ.pop("SHAMELA_ACTIVE_OCR_MODE", None)
-            else:
-                os.environ["SHAMELA_ACTIVE_OCR_MODE"] = prev_mode_env
-            try:
-                import qalam_bridge
-                qalam_bridge.evict_document(path)
-            except Exception:
-                pass
-            manuscript_detector.clear_document_context(path)
-            gc.collect()
 
 
 @contextmanager
@@ -148,14 +155,20 @@ def count(path):
 
 @contextmanager
 def _page(path, n):
-    with PDF_LOCK, pdf.PdfDocument(Path(path)) as document:
-        if not isinstance(n, int) or not 1 <= n <= len(document):
-            raise IndexError("رقم الصفحة خارج حدود الملف")
-        page = document[n - 1]
+    with PDF_LOCK:
+        shared = _batch_document and _batch_document[0] == os.path.abspath(path)
+        document = _batch_document[1] if shared else pdf.PdfDocument(Path(path))
         try:
-            yield document, page
+            if not isinstance(n, int) or not 1 <= n <= len(document):
+                raise IndexError("رقم الصفحة خارج حدود الملف")
+            page = document[n - 1]
+            try:
+                yield document, page
+            finally:
+                page.close()
         finally:
-            page.close()
+            if not shared:
+                document.close()
 
 
 def _image(page, scale, gray=False):
@@ -315,6 +328,19 @@ def _line_crop(im):
     return len(active) >= h * 0.35 and bytes(max(5, h // 10)) not in active
 
 
+def recognize_cpu_line(image, dpi):
+    """Recheck a few uncertain lines without loading another page-sized buffer."""
+    import tesserocr as ts
+
+    lang = "ara_best" if (_DATA / "ara_best.traineddata").exists() else "ara"
+    with _recognizer(ts, lang, ts.PSM.SINGLE_LINE) as api:
+        api.SetImage(image)
+        api.SetSourceResolution(max(70, round(dpi)))
+        if not api.Recognize():
+            raise RuntimeError("Tesseract failed")
+        return api.GetUTF8Text().strip(), float(api.MeanTextConf())
+
+
 def _run(im, model, dpi, crop, rotation, angle, psm):
     import tesserocr as ts
 
@@ -377,6 +403,16 @@ def _run(im, model, dpi, crop, rotation, angle, psm):
 
 
 def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_manuscripts=None):
+    if ocr_tuning.cpu_only(mode) and mode in ("auto", "smart_hybrid", "vlm_max"):
+        mode = "cpu_fast"
+    token = ocr_tuning.active_mode.set(mode)
+    try:
+        return _extract_page(path, n, mode, lang, crop, rotation, skip_manuscripts)
+    finally:
+        ocr_tuning.active_mode.reset(token)
+
+
+def _extract_page(path, n, mode, lang, crop, rotation, skip_manuscripts):
     """Extract one page with Tier 0 Qalam, Tier 1.5 Manuscript Facsimile Guard, and 5-Tier OCR/VLM."""
     valid_modes = ("auto", "smart_hybrid", "vlm_max", "cpu_fast", "fast", "ocr", "compare", "heritage")
     if mode not in valid_modes or rotation not in (0, 90, 180, 270):
@@ -392,19 +428,27 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
     if not force and lang == "ara" and crop == (0, 0, 1, 1) and rotation == 0 and os.getenv("RUBAIE_LEGACY_OCR") != "1":
         try:
             import qalam_bridge
-            qres = qalam_bridge.probe_page(path, n)
-            digital_rejected = bool(qres.get("needs_ocr")) and mode in ("smart_hybrid", "auto")
+            # Qalam 0.1.3 eagerly decodes every page on open. For large inputs
+            # stay page-local, especially after resume or on memory-limited PCs.
+            with _page(path, n) as (document, page):
+                page_local = len(document) > 256 or os.path.getsize(path) > 96 * 1024 * 1024
+                lbl = document.get_page_label(n - 1)
+                prot = page.get_rotation()
+            qres = (qalam_bridge.probe_pdfium(path, n) if page_local
+                    else qalam_bridge.probe_page(path, n))
+            reasons = qres.get("reasons") or []
+            digital_rejected = bool(qres.get("needs_ocr") and any(
+                r != "empty_text" and not r.startswith("qalam_") for r in reasons if isinstance(r, str)
+            ))
+            fallback = qres.get("engine") == "pdfium_fallback"
             if qres.get("usable_digital"):
                 manuscript_detector.record_if_section_divider(path, n, qres["text"])
-                with _page(path, n) as (document, page):
-                    lbl = document.get_page_label(n - 1)
-                    prot = page.get_rotation()
                 return dict(
                     pdf_page=n,
                     pdf_label=lbl,
                     layer_quality=qres.get("stats") or {},
                     images=0,
-                    flags=[],
+                    flags=qres.get("reasons", []),
                     rotation=0,
                     pdf_rotation=prot,
                     page_type="digital",
@@ -415,10 +459,10 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
                     reviewed=False,
                     text=qres["text"],
                     regions=qres.get("regions") or [],
-                    method="qalam",
-                    engine_tier="qalam",
-                    model="Qalam 0.1.3 (Digital Arabic RTL)",
-                    provider="Qalam Rust CPU",
+                    method="pdf" if fallback else "qalam",
+                    engine_tier="pdf" if fallback else "qalam",
+                    model="PDFium" if fallback else "Qalam 0.1.3 (Digital Arabic RTL)",
+                    provider="PDFium CPU" if fallback else "Qalam Rust CPU",
                     confidence=qres.get("confidence", 99.5),
                     words=[],
                 )
@@ -481,8 +525,8 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
             and not rotation
             and os.getenv("RUBAIE_LEGACY_OCR") != "1"
         )
-        if route:
-            scale = dpi / 72
+        if route or not use_ocr:
+            scale = dpi / 72 if route else 1
         else:
             im, scale = _image(page, dpi / 72, True)
         info = dict(
@@ -500,6 +544,13 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
             alternatives=[],
             reviewed=False,
         )
+
+    if not use_ocr:
+        import qalam_bridge
+        text = qalam_bridge.decompose_presentation_forms(layer) if lang == "ara" else layer
+        manuscript_detector.record_if_section_divider(path, n, text)
+        return dict(**info, text=text, method="pdf", engine_tier="pdf", provider="PDF CPU",
+                    confidence=None, words=[])
 
     if route:
         try:
@@ -523,9 +574,7 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
     layout = info["layout"] = _layout(im, use_ocr and mode in ("auto", "heritage"))
     if layout["wide"] or layout["central_gutter"]:
         flags.append("تحقّق من وجود صفحتين أو عمودين وترتيب القراءة")
-    if not use_ocr:
-        result = dict(text=layer, method="pdf", confidence=None, words=[])
-    elif layout["blank_candidate"] and not layer.strip() and not force:
+    if layout["blank_candidate"] and not layer.strip() and not force:
         info["page_type"] = "blank"
         flags.append("صفحة محتملة البياض، تأكّد من الصورة")
         result = dict(text="", method="blank", confidence=None, words=[])
@@ -547,7 +596,8 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
         line = crop != (0, 0, 1, 1) and _line_crop(im)
         try:
             result = _run(im, model_name, scale * 72, crop, rotation, angle, 7 if line else 3)
-        except (RuntimeError, MemoryError, ValueError, OSError):
+        except (ImportError, RuntimeError, ValueError, OSError) as tess_error:
+            flags.append("تعذر Tesseract " + str(tess_error)[:90])
             if lang == "ara" and not line and mode != "fast":
                 lines_seg, columns = hybrid.segments(im)
                 if lines_seg:
@@ -555,7 +605,7 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
                     if rescue["text"].strip():
                         flags.append("تعذر Tesseract، راجع قراءة PaddleOCR")
                         return {**info, **rescue, "columns": columns}
-            if not (uncovered and usable and not force):
+            if not (uncovered and usable and not force and not digital_rejected):
                 raise
             flags.append("تعذّر فحص الصورة، أُبقيت الطبقة النصية للمراجعة")
             info["alternatives"] = []
@@ -591,7 +641,6 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
                     try:
                         alt = hybrid.paddle(lines_seg)
                         candidates.append(alt)
-                        info["provider"] = alt["provider"]
                     except Exception as e:
                         flags.append("تعذر PaddleOCR " + str(e)[:90])
                 if len(candidates) < 2 or mode == "compare" or hybrid.distance(first["text"], candidates[-1]["text"]) > 0.12:
@@ -662,9 +711,11 @@ def extract(path, n, mode="auto", lang="ara", *, crop=None, rotation=0, skip_man
         if uncovered and usable and not force and not suspect and result["method"] == "ocr":
             info["alternatives"] = [result]
             result = dict(text=layer, method="pdf", confidence=None, words=[])
+    if result.get("method") == "ocr":
+        result.setdefault("provider", "Tesseract CPU")
     lines_cnt = Counter(s.strip() for s in result["text"].splitlines() if len(s.strip()) > 12)
     if any(k > 1 for k in lines_cnt.values()):
         flags.append("سطر مكرر محتمل")
-    if info.get("fallback") and not result["text"].strip() and result["method"] != "blank":
+    if not result["text"].strip() and result["method"] != "blank":
         result["method"] = "error"
     return {**info, **result}

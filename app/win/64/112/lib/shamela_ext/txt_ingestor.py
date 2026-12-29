@@ -40,8 +40,8 @@ def read_arabic_text_file(txt_path):
 
 def split_page_body_foot(page_text):
     lines = (page_text or "").splitlines()
-    if len(lines) >= 4:
-        start_idx = max(1, int(len(lines) * 0.45))
+    if len(lines) >= 3:
+        start_idx = max(1, int(len(lines) * 0.25))
         for i in range(start_idx, len(lines) - 1):
             if _FOOT_RULE_RE.match(lines[i]):
                 body = "\n".join(lines[:i]).rstrip()
@@ -54,13 +54,12 @@ def split_page_body_foot(page_text):
 def chunk_txt_into_pages(full_text, target_page_count=None, target_chars=2000):
     """Split TXT into logical pages. If target_page_count is set (PDF+TXT pair), align pages."""
     text = (full_text or "").strip("\n")
+    if "\f" in text:
+        exact = [part.strip("\n") for part in text.split("\f")]
+        if not target_page_count or len(exact) == target_page_count:
+            return exact
     if not text.strip():
         return [""] * max(1, target_page_count or 1)
-
-    if target_page_count and "\f" in text:
-        exact = [part.strip("\n") for part in text.split("\f")]
-        if len(exact) == target_page_count:
-            return exact
     explicit_parts = [p.strip("\n") for p in _PAGE_SPLIT_RE.split(text) if p.strip()]
     if len(explicit_parts) > 1:
         if not target_page_count or len(explicit_parts) == target_page_count:
@@ -150,26 +149,32 @@ def ingest_txt_into_layers(store, book_uid, txt_path, pdf_page_count=None, run_l
     pages = chunk_txt_into_pages(full_text, target_page_count=pdf_page_count)
     store.set_source_page_count(book_uid, len(pages))
 
-    for idx, ptxt in enumerate(pages, 1):
-        body, foot = split_page_body_foot(ptxt)
-        pdf_pno = idx if pdf_page_count else None
-        props = heritage_spell.analyze_page(body, foot, idx, {"method": "txt", "confidence": 100.0}) if run_layer3 else []
-        store.save_layer2_page_checkpoint(
-            proposals=props,
-            job_id=None,
-            book_uid=book_uid,
-            page_no=idx,
-            pdf_page_no=pdf_pno,
-            printed_label=str(idx),
-            raw_full_text=ptxt,
-            raw_body=body,
-            raw_foot=foot,
-            method="pdf_txt" if pdf_page_count else "txt",
-            confidence=100.0,
-            ocr_meta={"method": "pdf_txt" if pdf_page_count else "txt", "source": os.path.basename(str(txt_path))},
-        )
+    completed = store.get_completed_raw_pages(book_uid)
+    with store.checkpoint_writer() as writer:
+        for idx, ptxt in enumerate(pages, 1):
+            if idx in completed:
+                if store.get_raw_page(book_uid, idx)["raw_full_text"] != ptxt:
+                    raise ValueError("تختلف صفحة النص عن النسخة المحفوظة")
+                continue
+            body, foot = split_page_body_foot(ptxt)
+            pdf_pno = idx if pdf_page_count else None
+            props = heritage_spell.analyze_page(body, foot, idx, {"method": "txt", "confidence": 100.0}) if run_layer3 else []
+            store.save_layer2_page_checkpoint(
+                writer=writer,
+                proposals=props,
+                job_id=None,
+                book_uid=book_uid,
+                page_no=idx,
+                pdf_page_no=pdf_pno,
+                printed_label=str(idx),
+                raw_full_text=ptxt,
+                raw_body=body,
+                raw_foot=foot,
+                method="pdf_txt" if pdf_page_count else "txt",
+                confidence=100.0,
+                ocr_meta={"method": "pdf_txt" if pdf_page_count else "txt", "source": os.path.basename(str(txt_path))},
+            )
     toc = extract_toc_from_pages(pages)
-    if toc:
-        store.save_toc_entries(book_uid, toc)
+    store.save_toc_entries(book_uid, toc)
     store.set_sync_state(book_uid, "ready_unindexed")
     return len(pages), len(toc)

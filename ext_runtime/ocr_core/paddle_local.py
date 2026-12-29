@@ -5,11 +5,12 @@ ROOT=Path(__file__).resolve().parent
 MODELS=ROOT/'models'
 _lock=threading.Lock()
 _proc=None
+_proc_gpu=None
 
 def model(gpu):
     import onnxruntime as ort,yaml
     opt=ort.SessionOptions()
-    opt.intra_op_num_threads=2
+    opt.intra_op_num_threads=1
     opt.log_severity_level=3
     opt.enable_mem_pattern=False
     providers=['CPUExecutionProvider']
@@ -33,39 +34,60 @@ def predict(network,line):
 
 def close():
     global _proc
-    if _proc:
-        _proc.stdin.close()
-        try:_proc.wait(3)
-        except subprocess.TimeoutExpired:_proc.kill()
-        _proc=None
+    proc, _proc = _proc, None
+    if proc is not None:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            proc.wait(3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        finally:
+            proc.stdout.close()
+
 
 atexit.register(close)
 
+
 def read(lines):
-    global _proc
-    import numpy as np
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('PYTHON') and k.upper() not in ('TCL_LIBRARY', 'TK_LIBRARY')}
-    env['PYTHONUTF8'] = '1'
+    global _proc, _proc_gpu
+    import ocr_tuning
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith("PYTHON") and k.upper() not in ("TCL_LIBRARY", "TK_LIBRARY")}
+    env["PYTHONUTF8"] = "1"
+    cpu = ocr_tuning.cpu_only() or env.get("SHAMELA_DISABLE_DML") == "1" or not (MODELS / "dml").is_dir()
     with _lock:
-        for gpu in [True,False]:
+        for gpu in ([False] if cpu else [True, False]):
+            timer = None
             try:
+                if _proc is not None and (_proc_gpu != gpu or _proc.poll() is not None):
+                    close()
                 if _proc is None:
-                    _proc=subprocess.Popen([str(Path(sys.executable).with_name('python.exe')),'-B','-X','utf8','-u',__file__,str(int(gpu))],
-                        env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-                timer=threading.Timer(60,_proc.kill)
+                    _proc = subprocess.Popen(
+                        [sys.executable, "-B", "-X", "utf8", "-u", __file__, str(int(gpu))],
+                        env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    _proc_gpu = gpu
+                timer = threading.Timer(60, _proc.kill)
                 timer.start()
-                fp=_proc.stdin
-                fp.write((str(len(lines))+'\n').encode())
+                fp = _proc.stdin
+                fp.write((str(len(lines)) + "\n").encode())
                 for line in lines:
-                    fp.write(('%d %d\n'%line.shape).encode())
+                    fp.write(("%d %d\n" % line.shape).encode())
                     fp.write(line.tobytes())
                 fp.flush()
                 return json.loads(_proc.stdout.readline())
-            except Exception:
+            except (OSError, ValueError) as exc:
                 close()
-                if not gpu:raise
+                if not gpu:
+                    raise RuntimeError("Paddle CPU unavailable: " + str(exc)) from exc
             finally:
-                if 'timer' in locals():timer.cancel()
+                if timer:
+                    timer.cancel()
+
 
 if __name__=='__main__':
     gpu=sys.argv[1]=='1' and (MODELS/'dml').exists() and os.getenv('OCR_CPU')!='1'

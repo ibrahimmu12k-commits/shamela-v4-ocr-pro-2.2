@@ -63,7 +63,7 @@ def choose_adaptive_dpi(
     vlm_target_dpi = max(400, min(540, int(gpu_cfg.get("vlm_max_target_dpi") or 480)))
 
     if mode in ("cpu_fast", "fast"):
-        goal = 300
+        goal = 330 if dense_tashkeel_hint or native_scan_dpi >= 320 else 300
     elif mode == "vlm_max":
         goal = vlm_target_dpi
     elif mode == "heritage" or dense_tashkeel_hint:
@@ -74,6 +74,9 @@ def choose_adaptive_dpi(
         goal = 350
 
     max_mp = 16_400_000.0 if mode == "vlm_max" else 14_950_000.0
+    if mode in ("cpu_fast", "fast"):
+        ram = ocr_tuning.available_memory_mib()
+        max_mp = 5_000_000 if ram < 1200 else 8_000_000 if ram < 2200 else 12_000_000
     area_pt = max(1.0, page_width_pt * page_height_pt)
     max_side_pt = max(1.0, page_width_pt, page_height_pt)
     cap_pixels = 72.0 * ((max_mp / area_pt) ** 0.5)
@@ -137,24 +140,27 @@ def normalize_illumination_gentle(gray: np.ndarray) -> tuple[np.ndarray, bool]:
 
     small_h, small_w = max(16, h // 4), max(16, w // 4)
     small = cv2.resize(gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
-    k = max(15, (min(small_h, small_w) // 10) | 1)
+    k = min(63, max(15, (min(small_h, small_w) // 10) | 1))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     bg_small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, kernel)
     bg_small = cv2.GaussianBlur(bg_small, (k, k), 0)
 
     p5, p95 = (float(v) for v in np.percentile(bg_small, (5, 95)))
-    contrast_span = float(np.percentile(gray, 98)) - float(np.percentile(gray, 2))
+    contrast_span = float(np.ptp(np.percentile(gray[::3, ::3], (2, 98))))
 
     needs_flatten = (p95 - p5 > 18.0) or (float(np.median(bg_small)) < 218.0) or (contrast_span < 135.0)
     if not needs_flatten:
         return gray, False
 
-    bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
-    norm = np.clip(gray.astype(np.float32) / np.maximum(bg, 24.0) * 252.0, 0.0, 255.0).astype(np.uint8)
-
-    lo, hi = (float(v) for v in np.percentile(norm, (0.6, 99.2)))
+    # Keep the work planes 8-bit. A small LUT avoids several full-size float arrays.
+    bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_CUBIC)
+    np.maximum(bg, 24, out=bg)
+    norm = cv2.divide(gray, bg, scale=252.0)
+    del bg
+    lo, hi = np.percentile(norm[::3, ::3], (0.6, 99.2))
     if hi - lo >= 30.0:
-        norm = np.clip((norm.astype(np.float32) - lo) * (252.0 / (hi - lo)), 0.0, 255.0).astype(np.uint8)
+        lut = np.clip((np.arange(256) - lo) * (252.0 / (hi - lo)), 0, 255).astype(np.uint8)
+        norm = cv2.LUT(norm, lut)
 
     clahe = cv2.createCLAHE(clipLimit=1.30, tileGridSize=(16, 16))
     enhanced = clahe.apply(norm)
@@ -280,11 +286,14 @@ def detect_columns_and_footnote_rule(gray: np.ndarray) -> dict[str, Any]:
     open_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(24, w // 7), 1))
     horiz = cv2.morphologyEx(bridged, cv2.MORPH_OPEN, open_k)
 
-    num_cc, _, stats, _ = cv2.connectedComponentsWithStats(horiz, connectivity=8)
+    del bridged
+    num_cc, labels, stats, centers = cv2.connectedComponentsWithStats(horiz, connectivity=8)
+    del labels, horiz, centers
 
     vert_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(24, h // 9)))
     vert = cv2.morphologyEx(ink, cv2.MORPH_OPEN, vert_k)
-    num_vcc = cv2.connectedComponentsWithStats(vert, connectivity=8)[0] - 1
+    num_vcc = cv2.connectedComponents(vert, connectivity=8)[0] - 1
+    del vert
     is_table_grid = (num_cc - 1 >= 4) and (num_vcc >= 2)
 
     footnote_y: int | None = None
@@ -336,7 +345,8 @@ def detect_columns_and_footnote_rule(gray: np.ndarray) -> dict[str, Any]:
                 continue
 
             above_zone = row_ink[int(h * 0.09) : max(int(h * 0.09) + 1, cy - max(6, b["max_h"]))]
-            below_zone = row_ink[min(h - 2, cy + max(6, b["max_h"])) : int(h * 0.94)]
+            below_start = min(h - 2, cy + max(6, b["max_h"]))
+            below_zone = row_ink[below_start : int(h * 0.94)]
             if above_zone.size < 10 or below_zone.size < 8:
                 continue
 
@@ -345,7 +355,7 @@ def detect_columns_and_footnote_rule(gray: np.ndarray) -> dict[str, Any]:
             if above_active < max(12, int(h * 0.015)) or below_active < max(8, int(h * 0.008)):
                 continue
 
-            below_active_bottom_y = cy + int(np.flatnonzero(below_zone > 0.012)[-1])
+            below_active_bottom_y = below_start + int(np.flatnonzero(below_zone > 0.012)[-1])
             above_active_bottom_y = int(h * 0.09) + int(np.flatnonzero(above_zone > 0.015)[-1])
             gap_around = (cy - above_active_bottom_y) + (int(np.flatnonzero(below_zone > 0.012)[0]))
             if gap_around < max(4, int(h * 0.004)):
@@ -403,7 +413,7 @@ def preprocess_page_image(
     # Preserve sparse titles and page numbers even outside the central area.
     is_blank = int(inner.min()) >= 242 and int(gray.min()) >= 242
     if is_blank:
-        pil_g = Image.fromarray(gray, mode="L")
+        pil_g = Image.fromarray(gray)
         return HeritagePreprocessResult(
             gray=gray,
             pil_gray=pil_g,
@@ -422,7 +432,7 @@ def preprocess_page_image(
 
     # 4. Clean dark scanner borders & snapshot unflattened `raw_gray` for Tier 1.5 manuscript detector
     gray, border_cleaned = _clean_black_scanner_borders(gray)
-    raw_unflattened = gray.copy()
+    raw_unflattened = gray  # All following stages return new arrays or the unchanged input.
 
     # 5. Gentle illumination normalization (preserves 100% of dots & harakat)
     illum_done = False
@@ -441,7 +451,7 @@ def preprocess_page_image(
     # 8. Detect columns and footnote separator rule on the clean deskewed image
     geom = detect_columns_and_footnote_rule(gray)
 
-    pil_g = Image.fromarray(gray, mode="L")
+    pil_g = Image.fromarray(gray)
 
     return HeritagePreprocessResult(
         gray=gray,

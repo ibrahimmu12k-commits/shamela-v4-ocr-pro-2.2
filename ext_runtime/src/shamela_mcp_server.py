@@ -32,8 +32,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field as PField
 
-import mcp_cred_store
+from functools import wraps
+import unicodedata
 
+CUSTOM_ID_FLOOR = 500000  # Same allocation range as shamela_ext.catalog_guard.
 SERVER_NAME = "shamela-original-mcp"
 SERVER_VERSION = "1.0.0"
 DEFAULT_HTTP_HOST = "127.0.0.1"
@@ -81,6 +83,29 @@ def _wrap_untrusted_text(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reader_snapshot(method):
+    """Pin a Lucene generation per request. A concurrent refresh may retire it safely."""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        if hasattr(self._local, "readers"):
+            return method(self, *args, **kwargs)
+        with self._jvm_lock:
+            self._ensure_jvm()
+            pair = (self._page_reader, self._title_reader)
+            for reader in pair:
+                if reader is not None:
+                    reader.incRef()
+            self._local.readers = pair
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            del self._local.readers
+            for reader in pair:
+                if reader is not None:
+                    reader.decRef()
+    return run
+
+
 class ShamelaReadOnlyEngine:
     """Thread-safe, lock-free read-only bridge to Shamela SQLite + Lucene 10.6.1."""
 
@@ -93,6 +118,7 @@ class ShamelaReadOnlyEngine:
         self.store_title_dir = self.db_dir / "store" / "title"
 
         self._jvm_lock = threading.RLock()
+        self._local = threading.local()
         self._jvm_started = False
         self._page_dir_java = None
         self._title_dir_java = None
@@ -104,12 +130,16 @@ class ShamelaReadOnlyEngine:
     def _ro_sqlite(self, db_path: Path) -> sqlite3.Connection:
         if not db_path.is_file():
             raise FileNotFoundError(f"قاعدة البيانات غير موجودة: {db_path}")
-        uri = "file:///" + db_path.as_posix() + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=10.0, check_same_thread=False)
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA query_only = ON")
-        con.execute("PRAGMA trusted_schema = OFF")
-        return con
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=10.0)
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only = ON")
+            con.execute("PRAGMA trusted_schema = OFF")
+            return con
+        except BaseException:
+            con.close()
+            raise
 
     def _find_jvm_and_lucene(self) -> tuple[Path, Path]:
         jre_root = self.home / "app" / "win" / "64" / "jre"
@@ -204,7 +234,7 @@ class ShamelaReadOnlyEngine:
                 if changed is not None:
                     old = self._page_reader
                     self._page_reader = changed
-                    old.close()
+                    old.decRef()
 
             if self._title_reader is None and self.store_title_dir.is_dir():
                 self._title_dir_java = FSDirectory.open(Paths.get(str(self.store_title_dir)))
@@ -214,10 +244,24 @@ class ShamelaReadOnlyEngine:
                 if changed_t is not None:
                     old_t = self._title_reader
                     self._title_reader = changed_t
-                    old_t.close()
+                    old_t.decRef()
 
+    def close(self):
+        """Release owned readers and file handles after the transport has stopped."""
+        with self._jvm_lock:
+            for reader in (self._page_reader, self._title_reader):
+                if reader is not None:
+                    reader.decRef()
+            for obj in (self._page_dir_java, self._title_dir_java, self._shamela_analyzer, self._morph_analyzer):
+                if obj is not None:
+                    obj.close()
+            self._page_reader = self._title_reader = None
+            self._page_dir_java = self._title_dir_java = None
+            self._shamela_analyzer = self._morph_analyzer = None
+            self._jvm_started = False
+
+    @_reader_snapshot
     def tokenize(self, text: str, morphological: bool = False) -> list[str]:
-        self._ensure_jvm()
         analyzer = self._morph_analyzer if morphological else self._shamela_analyzer
         CharTermAttribute = jpype.JClass("org.apache.lucene.analysis.tokenattributes.CharTermAttribute")
         stream = analyzer.tokenStream("m_body" if morphological else "body", text)
@@ -244,20 +288,27 @@ class ShamelaReadOnlyEngine:
             return 0, 0
         con = self._ro_sqlite(self.ext_db)
         try:
-            ready = con.execute(
-                "SELECT COUNT(*) FROM layer1_sources WHERE source_type != 'pdf_to_txt_only' AND sync_state = 'indexed'"
-            ).fetchone()[0]
-            unready = con.execute(
-                "SELECT COUNT(*) FROM layer1_sources WHERE source_type != 'pdf_to_txt_only' AND sync_state != 'indexed'"
-            ).fetchone()[0]
-            return int(ready), int(unready)
-        except Exception:
-            return 0, 0
+            ready, total = con.execute(
+                "SELECT COALESCE(SUM(sync_state='indexed'),0), COUNT(*) FROM layer1_sources "
+                "WHERE source_type != 'pdf_to_txt_only'"
+            ).fetchone()
+            return ready, total - ready
         finally:
             con.close()
 
+    def _pending_custom_ids(self):
+        if not self.ext_db.is_file():
+            return set()
+        con = self._ro_sqlite(self.ext_db)
+        try:
+            return {row[0] for row in con.execute(
+                "SELECT shamela_book_id FROM layer1_sources WHERE sync_state != 'indexed' "
+                "AND shamela_book_id IS NOT NULL AND source_type != 'pdf_to_txt_only'")}
+        finally:
+            con.close()
+
+    @_reader_snapshot
     def health(self) -> dict[str, Any]:
-        self._ensure_jvm()
         con = self._ro_sqlite(self.master_db)
         try:
             ver = dict(con.execute("SELECT key, value FROM version").fetchall())
@@ -272,12 +323,12 @@ class ShamelaReadOnlyEngine:
             "shamela_home": str(self.home),
             "master_version": ver.get("master"),
             "ready_books_on_disk": int(ready_books),
-            "lucene_page_docs": int(self._page_reader.numDocs()) if self._page_reader else 0,
-            "lucene_title_docs": int(self._title_reader.numDocs()) if self._title_reader else 0,
+            "lucene_page_docs": int(self._local.readers[0].numDocs()) if self._local.readers[0] else 0,
+            "lucene_title_docs": int(self._local.readers[1].numDocs()) if self._local.readers[1] else 0,
         }
 
+    @_reader_snapshot
     def library_stats(self) -> dict[str, Any]:
-        self._ensure_jvm()
         con = self._ro_sqlite(self.master_db)
         try:
             total_catalog = con.execute("SELECT COUNT(*) FROM book").fetchone()[0]
@@ -298,7 +349,7 @@ class ShamelaReadOnlyEngine:
             "custom_books_in_progress_excluded": custom_in_progress,
             "total_categories": int(cat_count),
             "total_authors": int(auth_count),
-            "indexed_pages_count": int(self._page_reader.numDocs()) if self._page_reader else 0,
+            "indexed_pages_count": int(self._local.readers[0].numDocs()) if self._local.readers[0] else 0,
         }
 
     def list_categories(self) -> dict[str, Any]:
@@ -408,10 +459,15 @@ class ShamelaReadOnlyEngine:
 
         where = ["1=1"]
         params: list[Any] = []
+        pending = self._pending_custom_ids()
         if only_ready:
-            where.append("COALESCE(b.major_ondisk, 0) > 0")
+            where.append("b.major_ondisk > 0")
+            if pending:
+                where.append("b.book_id NOT IN (" + ",".join("?" for _ in pending) + ")")
+                params.extend(pending)
         if only_custom_added:
-            where.append("b.book_id >= 900000000")
+            where.append("b.book_id >= ?")
+            params.append(CUSTOM_ID_FLOOR)
         if category_id is not None:
             where.append("b.book_category = ?")
             params.append(int(category_id))
@@ -446,7 +502,7 @@ class ShamelaReadOnlyEngine:
             ).fetchall()
             books = []
             for r in rows:
-                ready = int(r["major_ondisk"] or 0) > 0
+                ready = int(r["major_ondisk"] or 0) > 0 and r["book_id"] not in pending
                 meta = {}
                 if r["meta_data"]:
                     try:
@@ -463,7 +519,7 @@ class ShamelaReadOnlyEngine:
                     "author_death": r["death_text"] or "",
                     "status": "ready" if ready else "unindexed_not_downloaded",
                     "has_local_pdf": bool(r["pdf_ondisk"]),
-                    "is_custom_added": int(r["book_id"]) >= 900000000,
+                    "is_custom_added": int(r["book_id"]) >= CUSTOM_ID_FLOOR,
                     "edition": meta.get("edition", ""),
                 })
             next_off = offset + len(books)
@@ -528,29 +584,29 @@ class ShamelaReadOnlyEngine:
             con.close()
 
     def _get_page_row_meta(self, book_id: int, page_id: int) -> dict[str, Any]:
+        return self._page_metadata(book_id, [page_id])[page_id]
+
+    def _page_metadata(self, book_id, ids):
+        # Search results are bounded to 100 hits, context windows to 11.
+        result = {n: {"page_id": n, "part": "", "printed_page": n, "number": n, "pdf_page": None}
+                  for n in ids}
         bdb = self._book_db_path(book_id)
-        if not bdb.is_file():
-            return {"page_id": page_id, "part": "", "printed_page": page_id, "number": page_id, "pdf_page": None}
+        if not result or not bdb.is_file():
+            return result
         con = self._ro_sqlite(bdb)
         try:
-            row = con.execute(
-                "SELECT id, part, page, number, services FROM page WHERE id = ?", (int(page_id),)
-            ).fetchone()
-            if not row:
-                return {"page_id": page_id, "part": "", "printed_page": page_id, "number": page_id, "pdf_page": None}
-            pdf_p = None
-            if row["services"]:
+            placeholders = ",".join("?" for _ in result)
+            for row in con.execute(
+                f"SELECT id, part, page, number, services FROM page WHERE id IN ({placeholders})",
+                tuple(result),
+            ):
                 try:
-                    pdf_p = json.loads(row["services"]).get("pdf_page")
-                except Exception:
-                    pdf_p = None
-            return {
-                "page_id": int(row["id"]),
-                "part": row["part"] or "",
-                "printed_page": row["page"],
-                "number": row["number"],
-                "pdf_page": pdf_p,
-            }
+                    pdf_page = json.loads(row["services"] or "{}").get("pdf_page")
+                except (ValueError, TypeError, AttributeError):
+                    pdf_page = None
+                result[row["id"]].update(part=row["part"] or "", printed_page=row["page"],
+                                         number=row["number"], pdf_page=pdf_page)
+            return result
         finally:
             con.close()
 
@@ -572,8 +628,8 @@ class ShamelaReadOnlyEngine:
             "parent": str(doc.get("parent") or ""),
         }
 
+    @_reader_snapshot
     def get_book_info(self, book_id: int) -> dict[str, Any]:
-        self._ensure_jvm()
         meta_map = self._get_book_meta_map([int(book_id)])
         if int(book_id) not in meta_map:
             raise ValueError(f"الكتاب رقم {book_id} غير موجود في قاعدة البيانات")
@@ -620,12 +676,12 @@ class ShamelaReadOnlyEngine:
             "parts": [p for p in parts if p],
             "toc_headings_count": int(toc_count),
             "bibliography_card": biblio_text,
-            "is_custom_added": int(book_id) >= 900000000,
+            "is_custom_added": int(book_id) >= CUSTOM_ID_FLOOR,
         })
         return _wrap_untrusted_text(info)
 
+    @_reader_snapshot
     def get_book_toc(self, book_id: int, limit: int = 100, cursor: str | None = None) -> dict[str, Any]:
-        self._ensure_jvm()
         limit = max(1, min(500, int(limit)))
         offset = max(0, int(_decode_cursor(cursor).get("offset", 0)))
         bdb = self._book_db_path(int(book_id))
@@ -645,7 +701,7 @@ class ShamelaReadOnlyEngine:
         headings = []
         for r in rows:
             tid = int(r["id"])
-            doc = self._fetch_lucene_doc_by_id(self._title_reader, f"{int(book_id)}-{tid}")
+            doc = self._fetch_lucene_doc_by_id(self._local.readers[1], f"{int(book_id)}-{tid}")
             headings.append({
                 "title_id": tid,
                 "page_id": int(r["page"]),
@@ -670,6 +726,7 @@ class ShamelaReadOnlyEngine:
         con = self._ro_sqlite(self.master_db)
         try:
             _, custom_in_prog = self._get_unready_custom_counts()
+            pending = self._pending_custom_ids() if custom_in_prog else set()
             if book_ids:
                 clean_ids = sorted(set(int(x) for x in book_ids))
                 ph = ",".join("?" for _ in clean_ids)
@@ -677,7 +734,7 @@ class ShamelaReadOnlyEngine:
                     f"SELECT book_id, COALESCE(major_ondisk, 0) AS rdy FROM book WHERE book_id IN ({ph})",
                     clean_ids,
                 ).fetchall()
-                ready = [int(r["book_id"]) for r in rows if int(r["rdy"]) > 0]
+                ready = [int(r["book_id"]) for r in rows if int(r["rdy"]) > 0 and r["book_id"] not in pending]
                 excluded = (len(clean_ids) - len(ready))
                 return ready, len(ready), excluded
             if category_ids:
@@ -687,13 +744,18 @@ class ShamelaReadOnlyEngine:
                     f"SELECT book_id, COALESCE(major_ondisk, 0) AS rdy FROM book WHERE book_category IN ({ph})",
                     clean_cats,
                 ).fetchall()
-                ready = [int(r["book_id"]) for r in rows if int(r["rdy"]) > 0]
+                ready = [int(r["book_id"]) for r in rows if int(r["rdy"]) > 0 and r["book_id"] not in pending]
                 excluded = sum(1 for r in rows if int(r["rdy"]) <= 0) + custom_in_prog
                 return ready, len(ready), excluded
 
-            ready_cnt = con.execute("SELECT COUNT(*) FROM book WHERE COALESCE(major_ondisk, 0) > 0").fetchone()[0]
-            unready_cnt = con.execute("SELECT COUNT(*) FROM book WHERE COALESCE(major_ondisk, 0) <= 0").fetchone()[0]
-            return None, int(ready_cnt), int(unready_cnt) + custom_in_prog
+            if pending:
+                ready = [r[0] for r in con.execute("SELECT book_id FROM book WHERE major_ondisk>0")
+                         if r[0] not in pending]
+                total = con.execute("SELECT COUNT(*) FROM book").fetchone()[0]
+                return ready, len(ready), total - len(ready) + custom_in_prog - len(pending)
+            ready_cnt = con.execute("SELECT COUNT(*) FROM book WHERE major_ondisk>0").fetchone()[0]
+            total = con.execute("SELECT COUNT(*) FROM book").fetchone()[0]
+            return None, ready_cnt, total - ready_cnt + custom_in_prog
         finally:
             con.close()
 
@@ -715,6 +777,7 @@ class ShamelaReadOnlyEngine:
         suffix = "..." if end < len(text) else ""
         return prefix + text[start:end] + suffix
 
+    @_reader_snapshot
     def _execute_lucene_search(
         self,
         query_text: str,
@@ -728,10 +791,9 @@ class ShamelaReadOnlyEngine:
         limit: int = 25,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        self._ensure_jvm()
         if not query_text or not query_text.strip():
             raise ValueError("نص البحث فارغ")
-        if self._page_reader is None:
+        if self._local.readers[0] is None:
             raise RuntimeError("فهرس الصفحات غير متاح")
 
         limit = max(1, min(100, int(limit)))
@@ -755,46 +817,36 @@ class ShamelaReadOnlyEngine:
                 "results": [],
             })
 
-        tokens = self.tokenize(query_text, morphological=morphological)
-        if not tokens:
-            raise ValueError("لم يُستخلص أي مصطلح قابل للبحث من العبارة المدخلة")
+        # Normalize the analysis copy only. Literal verification still uses query_text.
+        analysis_text = unicodedata.normalize("NFC", query_text)
 
         IndexSearcher = jpype.JClass("org.apache.lucene.search.IndexSearcher")
         BooleanQueryBuilder = jpype.JClass("org.apache.lucene.search.BooleanQuery$Builder")
         BooleanClauseOccur = jpype.JClass("org.apache.lucene.search.BooleanClause$Occur")
-        PhraseQueryBuilder = jpype.JClass("org.apache.lucene.search.PhraseQuery$Builder")
-        TermQuery = jpype.JClass("org.apache.lucene.search.TermQuery")
+        QueryBuilder = jpype.JClass("org.apache.lucene.util.QueryBuilder")
+        analyzer = self._morph_analyzer if morphological else self._shamela_analyzer
+        builder = QueryBuilder(analyzer)
         TermInSetQuery = jpype.JClass("org.apache.lucene.search.TermInSetQuery")
-        Term = jpype.JClass("org.apache.lucene.index.Term")
         BytesRef = jpype.JClass("org.apache.lucene.util.BytesRef")
         JList = jpype.JClass("java.util.ArrayList")
-        QueryParser = jpype.JClass("org.apache.lucene.queryparser.classic.QueryParser")
 
         fields = ("m_body", "m_foot") if morphological else ("body", "foot")
         field_disjunction = BooleanQueryBuilder()
 
+        has_terms = False
         for fld in fields:
-            if morphological and match_mode == "phrase":
-                qp = QueryParser(fld, self._morph_analyzer)
-                escaped = query_text.replace('"', " ").strip()
-                q_fld = qp.parse(f'"{escaped}"')
-            elif match_mode == "phrase":
-                pq = PhraseQueryBuilder()
-                pq.setSlop(0)
-                for tok in tokens:
-                    pq.add(Term(fld, tok))
-                q_fld = pq.build()
-            elif match_mode == "any_term":
-                bq = BooleanQueryBuilder()
-                for tok in set(tokens):
-                    bq.add(TermQuery(Term(fld, tok)), BooleanClauseOccur.SHOULD)
-                q_fld = bq.build()
-            else:  # all_terms
-                bq = BooleanQueryBuilder()
-                for tok in set(tokens):
-                    bq.add(TermQuery(Term(fld, tok)), BooleanClauseOccur.MUST)
-                q_fld = bq.build()
+            # Lucene groups alternatives at a single position (synonyms and roots).
+            if match_mode == "phrase":
+                q_fld = builder.createPhraseQuery(fld, analysis_text)
+            else:
+                occur = BooleanClauseOccur.SHOULD if match_mode == "any_term" else BooleanClauseOccur.MUST
+                q_fld = builder.createBooleanQuery(fld, analysis_text, occur)
+            if q_fld is None:
+                continue
             field_disjunction.add(q_fld, BooleanClauseOccur.SHOULD)
+            has_terms = True
+        if not has_terms:
+            raise ValueError("لم يُستخلص أي مصطلح قابل للبحث من العبارة المدخلة")
 
         root_q = BooleanQueryBuilder()
         root_q.add(field_disjunction.build(), BooleanClauseOccur.MUST)
@@ -806,7 +858,7 @@ class ShamelaReadOnlyEngine:
             root_q.add(TermInSetQuery("book_key", b_list), BooleanClauseOccur.FILTER)
 
         final_query = root_q.build()
-        searcher = IndexSearcher(self._page_reader)
+        searcher = IndexSearcher(self._local.readers[0])
         stored = searcher.storedFields()
 
         capped = False
@@ -868,8 +920,12 @@ class ShamelaReadOnlyEngine:
         b_meta = self._get_book_meta_map(list(involved_bids))
         needle_terms = [query_text.strip()] + query_text.strip().split()
         results = []
+        grouped = {}
+        for bid, pid, *_ in raw_items:
+            grouped.setdefault(bid, []).append(pid)
+        pages = {bid: self._page_metadata(bid, ids) for bid, ids in grouped.items()}
         for bid, pid, score, body_txt, foot_txt in raw_items:
-            p_meta = self._get_page_row_meta(bid, pid)
+            p_meta = pages[bid][pid]
             bm = b_meta.get(bid, {})
             in_foot = (query_text.strip() in foot_txt) or (not body_txt and bool(foot_txt))
             target_txt = foot_txt if (in_foot and query_text.strip() not in body_txt) else body_txt
@@ -903,8 +959,8 @@ class ShamelaReadOnlyEngine:
             "results": results,
         })
 
+    @_reader_snapshot
     def get_page(self, book_id: int, page_id: int) -> dict[str, Any]:
-        self._ensure_jvm()
         bid, pid = int(book_id), int(page_id)
         bm = self._get_book_meta_map([bid]).get(bid)
         if not bm:
@@ -912,7 +968,7 @@ class ShamelaReadOnlyEngine:
         if bm["major_ondisk"] <= 0:
             raise ValueError(f"الكتاب رقم {bid} غير محمّل نصياً على القرص")
         p_meta = self._get_page_row_meta(bid, pid)
-        doc = self._fetch_lucene_doc_by_id(self._page_reader, f"{bid}-{pid}")
+        doc = self._fetch_lucene_doc_by_id(self._local.readers[0], f"{bid}-{pid}")
         if not doc:
             raise ValueError(f"الصفحة {pid} غير موجودة في الكتاب {bid}")
 
@@ -926,7 +982,7 @@ class ShamelaReadOnlyEngine:
                     "SELECT id FROM title WHERE page <= ? ORDER BY page DESC, id DESC LIMIT 1", (pid,)
                 ).fetchone()
                 if trow:
-                    tdoc = self._fetch_lucene_doc_by_id(self._title_reader, f"{bid}-{int(trow['id'])}")
+                    tdoc = self._fetch_lucene_doc_by_id(self._local.readers[1], f"{bid}-{int(trow['id'])}")
                     heading = tdoc.get("body", "")
             finally:
                 con.close()
@@ -949,10 +1005,10 @@ class ShamelaReadOnlyEngine:
             "footnotes": doc.get("foot", ""),
         })
 
+    @_reader_snapshot
     def get_context_window(
         self, book_id: int, page_id: int, before_pages: int = 1, after_pages: int = 1
     ) -> dict[str, Any]:
-        self._ensure_jvm()
         bid, pid = int(book_id), int(page_id)
         before_pages = max(0, min(5, int(before_pages)))
         after_pages = max(0, min(5, int(after_pages)))
@@ -971,9 +1027,10 @@ class ShamelaReadOnlyEngine:
         end_p = min(int(max_id), pid + after_pages)
         bm = self._get_book_meta_map([bid]).get(bid, {})
         pages = []
+        metadata = self._page_metadata(bid, range(start_p, end_p + 1))
         for p in range(start_p, end_p + 1):
-            p_meta = self._get_page_row_meta(bid, p)
-            doc = self._fetch_lucene_doc_by_id(self._page_reader, f"{bid}-{p}")
+            p_meta = metadata[p]
+            doc = self._fetch_lucene_doc_by_id(self._local.readers[0], f"{bid}-{p}")
             pages.append({
                 "page_id": p,
                 "is_target_page": p == pid,
@@ -992,10 +1049,10 @@ class ShamelaReadOnlyEngine:
             "pages": pages,
         })
 
+    @_reader_snapshot
     def get_book_chunk(
         self, book_id: int, start_page_id: int = 1, chunk_pages: int = 10, cursor: str | None = None
     ) -> dict[str, Any]:
-        self._ensure_jvm()
         bid = int(book_id)
         chunk_pages = max(1, min(30, int(chunk_pages)))
         cur_obj = _decode_cursor(cursor)
@@ -1022,7 +1079,7 @@ class ShamelaReadOnlyEngine:
         items = []
         for r in page_rows:
             pid = int(r["id"])
-            doc = self._fetch_lucene_doc_by_id(self._page_reader, f"{bid}-{pid}")
+            doc = self._fetch_lucene_doc_by_id(self._local.readers[0], f"{bid}-{pid}")
             items.append({
                 "page_id": pid,
                 "part": r["part"] or "",
@@ -1067,14 +1124,14 @@ class ShamelaReadOnlyEngine:
             "has_local_pdf": bm["has_local_pdf"],
         }
 
+    @_reader_snapshot
     def verify_source(self, book_id: int, page_id: int) -> dict[str, Any]:
-        self._ensure_jvm()
         bid, pid = int(book_id), int(page_id)
         bm = self._get_book_meta_map([bid]).get(bid)
         if not bm:
             raise ValueError(f"الكتاب رقم {bid} غير موجود")
         pm = self._get_page_row_meta(bid, pid)
-        doc = self._fetch_lucene_doc_by_id(self._page_reader, f"{bid}-{pid}")
+        doc = self._fetch_lucene_doc_by_id(self._local.readers[0], f"{bid}-{pid}")
         indexed_body = doc.get("body", "")
         indexed_foot = doc.get("foot", "")
         indexed_sha = hashlib.sha256((indexed_body + "\n" + indexed_foot).encode("utf-8")).hexdigest()
@@ -1083,13 +1140,13 @@ class ShamelaReadOnlyEngine:
             "book_id": bid,
             "page_id": pid,
             "book_name": bm["book_name"],
-            "is_custom_added": bid >= 900000000,
+            "is_custom_added": bid >= CUSTOM_ID_FLOOR,
             "indexed_text_sha256": indexed_sha,
             "pdf_page_reference": pm["pdf_page"],
             "has_local_pdf": bm["has_local_pdf"],
         }
 
-        if bid >= 900000000 and self.ext_db.is_file():
+        if bid >= CUSTOM_ID_FLOOR and self.ext_db.is_file():
             con = self._ro_sqlite(self.ext_db)
             try:
                 l1 = con.execute("SELECT * FROM layer1_sources WHERE shamela_book_id = ?", (bid,)).fetchone()
@@ -1292,6 +1349,7 @@ def build_mcp_server(shamela_home: Path, host: str = DEFAULT_HTTP_HOST, port: in
 def _run_hardened_http(mcp: MCPServer, engine: ShamelaReadOnlyEngine, host: str, port: int, require_auth: bool = True) -> None:
     """Run Streamable HTTP MCP endpoint behind security middleware (Bearer auth, Host guard, size limit, rate limit)."""
     import uvicorn
+    import mcp_cred_store
     from starlette.responses import JSONResponse
 
     inner_app = mcp.streamable_http_app(
@@ -1387,14 +1445,16 @@ def main() -> int:
 
     home = Path(args.shamela_home).resolve()
     mcp, engine = build_mcp_server(home, host=args.host, port=args.port)
-    # Warm JVM & Lucene readers upfront
-    engine._ensure_jvm()
-
-    if args.transport == "stdio":
-        mcp.run(transport="stdio")
-    else:
-        mcp_cred_store.ensure_local_bearer_token(rotate=False)
-        _run_hardened_http(mcp, engine, host=args.host, port=args.port, require_auth=not args.no_auth)
+    try:
+        engine._ensure_jvm()
+        if args.transport == "stdio":
+            mcp.run(transport="stdio")
+        else:
+            import mcp_cred_store
+            mcp_cred_store.ensure_local_bearer_token(rotate=False)
+            _run_hardened_http(mcp, engine, host=args.host, port=args.port, require_auth=not args.no_auth)
+    finally:
+        engine.close()
     return 0
 
 

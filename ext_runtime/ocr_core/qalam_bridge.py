@@ -383,17 +383,7 @@ def probe_page(pdf_path: Path | str, page_no: int) -> dict[str, Any]:
     try:
         doc = _get_qalam_document(p)
         if not (1 <= page_no <= len(doc)):
-            return {
-                "usable_digital": False,
-                "needs_ocr": True,
-                "text": "",
-                "body": "",
-                "foot": "",
-                "regions": [],
-                "confidence": 0.0,
-                "engine": "qalam",
-                "reasons": ["page_out_of_range"],
-            }
+            return probe_pdfium(p, page_no, ["qalam_page_unavailable"])
         qpage = doc.page(page_no)
         q_needs_ocr = bool(getattr(qpage, "needs_ocr", True))
         q_verdict = str(getattr(qpage, "verdict", "needs_ocr"))
@@ -482,75 +472,82 @@ def probe_page(pdf_path: Path | str, page_no: int) -> dict[str, Any]:
     except Exception as q_exc:
         # Graceful fallback to memory-safe pypdfium2 (avoiding PyMuPDF 1.26.7 get_text segfault on Skia tagged PDFs)
         fb_reasons = [f"qalam_fallback:{type(q_exc).__name__}"]
-        try:
-            import pypdfium2 as pdfium
+        return probe_pdfium(p, page_no, fb_reasons)
 
-            from pdfengine import PDF_LOCK
-            with PDF_LOCK, pdfium.PdfDocument(Path(p)) as pdoc:
-                ppage = pdoc[page_no - 1]
-                tp = ppage.get_textpage()
-                try:
-                    raw_ftext = tp.get_text_bounded(errors="replace").strip()
-                finally:
-                    tp.close()
-                area = max(1.0, float(ppage.get_width() * ppage.get_height()))
-                big_imgs = False
-                for obj in ppage.get_objects():
-                    if obj.type == 3:
-                        try:
-                            l, b, r, t = obj.get_bounds()
-                            if (r - l) * (t - b) > 0.30 * area:
-                                big_imgs = True
-                                break
-                        except Exception:
-                            pass
-                ppage.close()
 
-            norm_text = decompose_presentation_forms(raw_ftext)
-            sane_ok, sanity_reasons, stats = check_arabic_text_sanity(norm_text)
-            if big_imgs:
-                sane_ok = False
-                sanity_reasons.append("fallback_has_scan_image")
+def probe_pdfium(p, page_no, reasons=()):
+    """Read just one text layer. Do not instantiate a whole-book Qalam Document."""
+    fb_reasons = list(reasons)
+    try:
+        from pdfengine import _page
+        with _page(p, page_no) as (_, ppage):
+            tp = ppage.get_textpage()
+            try:
+                if tp.count_chars() > 2_000_000:
+                    raise ValueError("طبقة نصية كبيرة جداً")
+                raw_ftext = tp.get_text_bounded(errors="replace").strip()
+            finally:
+                tp.close()
+            area = max(1.0, float(ppage.get_width() * ppage.get_height()))
+            big_imgs = False
+            images = 0
+            for obj in ppage.get_objects():
+                if obj.type == 3:
+                    images += 1
+                    try:
+                        l, b, r, t = obj.get_bounds()
+                        if (r - l) * (t - b) > 0.30 * area:
+                            big_imgs = True
+                            break
+                    except Exception:
+                        big_imgs = True
+                        break
 
-            if sane_ok and stats.get("alnum", 0) >= 40:
-                body, foot, regions = _split_qalam_lines_body_foot(None, norm_text)
-                return {
-                    "usable_digital": True,
-                    "needs_ocr": False,
-                    "text": body + ("\n" + ("─" * 16) + "\n" + foot if foot else ""),
-                    "body": body,
-                    "foot": foot,
-                    "regions": regions,
-                    "confidence": 96.0,
-                    "engine": "pdfium_fallback",
-                    "verdict": "ok_fallback",
-                    "reasons": fb_reasons,
-                    "stats": stats,
-                }
+        norm_text = decompose_presentation_forms(raw_ftext)
+        sane_ok, sanity_reasons, stats = check_arabic_text_sanity(norm_text)
+        if big_imgs or (images and stats.get("alnum", 0) < 75):
+            sane_ok = False
+            sanity_reasons.append("fallback_has_scan_image")
+
+        if sane_ok and stats.get("alnum", 0) >= 40 and not images:
+            body, foot, regions = _split_qalam_lines_body_foot(None, norm_text)
             return {
-                "usable_digital": False,
-                "needs_ocr": True,
-                "text": "",
-                "body": "",
-                "foot": "",
-                "regions": [],
-                "confidence": 0.0,
+                "usable_digital": True,
+                "needs_ocr": False,
+                "text": body + ("\n" + ("─" * 16) + "\n" + foot if foot else ""),
+                "body": body,
+                "foot": foot,
+                "regions": regions,
+                "confidence": 96.0,
                 "engine": "pdfium_fallback",
-                "verdict": "needs_ocr",
-                "reasons": fb_reasons + sanity_reasons,
+                "verdict": "ok_fallback",
+                "reasons": fb_reasons,
                 "stats": stats,
             }
-        except Exception as fb_exc:
-            return {
-                "usable_digital": False,
-                "needs_ocr": True,
-                "text": "",
-                "body": "",
-                "foot": "",
-                "regions": [],
-                "confidence": 0.0,
-                "engine": "fallback_error",
-                "verdict": "needs_ocr",
-                "reasons": fb_reasons + [f"pdfium_err:{type(fb_exc).__name__}"],
-                "stats": {},
-            }
+        return {
+            "usable_digital": False,
+            "needs_ocr": True,
+            "text": "",
+            "body": "",
+            "foot": "",
+            "regions": [],
+            "confidence": 0.0,
+            "engine": "pdfium_fallback",
+            "verdict": "needs_ocr",
+            "reasons": fb_reasons + sanity_reasons,
+            "stats": stats,
+        }
+    except Exception as fb_exc:
+        return {
+            "usable_digital": False,
+            "needs_ocr": True,
+            "text": "",
+            "body": "",
+            "foot": "",
+            "regions": [],
+            "confidence": 0.0,
+            "engine": "fallback_error",
+            "verdict": "needs_ocr",
+            "reasons": fb_reasons + [f"pdfium_err:{type(fb_exc).__name__}"],
+            "stats": {},
+        }

@@ -101,9 +101,8 @@ def segments(im):
     return lines,columns
 
 def logical(s):
-    # CTC emits visual runs. Preserve order within digits and Latin runs.
-    if not re.search('[\u0600-\u06ff\ufb50-\ufeff]',s):return s
-    return ''.join(reversed(re.findall(r'[a-zA-Z0-9٠-٩۰-۹]+|.',s))).strip()
+    from waraqa.bidi import logical_from_visual
+    return logical_from_visual(s).strip()
 
 def paddle(lines):
     import paddle_local

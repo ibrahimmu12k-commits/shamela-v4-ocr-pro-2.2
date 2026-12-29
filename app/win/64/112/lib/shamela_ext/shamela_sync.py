@@ -8,7 +8,10 @@ altering any original database schema or search algorithm.
 """
 from __future__ import print_function
 
+from contextlib import closing, contextmanager
+import hashlib
 import json
+import traceback
 import os
 import shutil
 import sqlite3
@@ -74,22 +77,27 @@ def _snapshot_master_db(home_dir):
         os.makedirs(bdir)
     dst = os.path.join(bdir, "master_pre_custom_sync.db")
     uri = Path(master_path).resolve().as_uri() + "?mode=ro"
-    src_con = sqlite3.connect(uri, uri=True, timeout=15.0)
-    dst_con = sqlite3.connect(dst)
-    try:
-        src_con.backup(dst_con)
-    finally:
-        dst_con.close()
-        src_con.close()
+    with closing(sqlite3.connect(uri, uri=True, timeout=15.0)) as src_con, \
+            closing(sqlite3.connect(dst, timeout=15.0)) as dst_con:
+        src_con.backup(dst_con, pages=256)
+        if dst_con.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+            raise RuntimeError("تعذر التحقق من سلامة نقطة الاستعادة")
     return dst
 
 
 def _write_book_sqlite_atomic(book_db_path, rendered_pages, toc_entries, has_pdf):
     """Create database/book/<xxx>/<book_id>.db atomically and verify PRAGMA integrity_check."""
     parent = os.path.dirname(book_db_path)
-    if not os.path.isdir(parent):
-        os.makedirs(parent)
-    tmp_path = book_db_path + ".tmp-" + uuid.uuid4().hex
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = str(book_db_path) + ".tmp-" + uuid.uuid4().hex
+    try:
+        _write_book_file(tmp_path, book_db_path, rendered_pages, toc_entries, has_pdf)
+    finally:
+        if os.path.isfile(tmp_path):
+            os.unlink(tmp_path)
+
+
+def _write_book_file(tmp_path, book_db_path, rendered_pages, toc_entries, has_pdf):
     con = sqlite3.connect(tmp_path)
     try:
         con.execute("PRAGMA journal_mode = DELETE")
@@ -98,12 +106,7 @@ def _write_book_sqlite_atomic(book_db_path, rendered_pages, toc_entries, has_pdf
         con.execute(
             "CREATE TABLE page (id INTEGER PRIMARY KEY, part TEXT, page INTEGER, number INTEGER, services TEXT)"
         )
-        con.execute("CREATE INDEX part on page (part)")
-        con.execute("CREATE INDEX page_id on page (page)")
-        con.execute("CREATE INDEX number on page (number)")
         con.execute("CREATE TABLE title (id INTEGER PRIMARY KEY, page INTEGER, parent INTEGER)")
-        con.execute("CREATE INDEX parent on title (parent)")
-        con.execute("CREATE INDEX correspond on title (page)")
 
         for p in rendered_pages:
             pno = int(p["page_no"])
@@ -127,6 +130,12 @@ def _write_book_sqlite_atomic(book_db_path, rendered_pages, toc_entries, has_pdf
                 "INSERT INTO title (id, page, parent) VALUES (?, ?, ?)",
                 (tid, tpage, tparent),
             )
+        con.execute("CREATE INDEX part on page (part)")
+        con.execute("CREATE INDEX page_id on page (page)")
+        con.execute("CREATE INDEX number on page (number)")
+        con.execute("CREATE INDEX parent on title (parent)")
+        con.execute("CREATE INDEX correspond on title (page)")
+
         con.commit()
         chk = con.execute("PRAGMA integrity_check(1)").fetchone()
         if not chk or chk[0] != "ok":
@@ -134,28 +143,37 @@ def _write_book_sqlite_atomic(book_db_path, rendered_pages, toc_entries, has_pdf
     finally:
         con.close()
 
-    replaced = False
-    for _attempt in range(4):
-        try:
-            os.replace(tmp_path, book_db_path)
-            replaced = True
-            break
-        except OSError:
-            time.sleep(0.25)
-    if not replaced:
-        # Fallback if Shamela reader or read-only MCP holds an open file handle on book_db_path
-        src_con = sqlite3.connect(tmp_path, timeout=15.0)
-        dst_con = sqlite3.connect(book_db_path, timeout=15.0)
-        try:
-            dst_con.execute("PRAGMA busy_timeout = 15000")
-            src_con.backup(dst_con)
-        finally:
-            dst_con.close()
-            src_con.close()
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    # Never replace a live SQLite file underneath its WAL or an open reader.
+    if not os.path.exists(book_db_path):
+        os.replace(tmp_path, book_db_path)
+    else:
+        with closing(sqlite3.connect(tmp_path)) as source, \
+                closing(sqlite3.connect(book_db_path, timeout=15)) as target:
+            deadline = time.monotonic() + 30
+
+            def check_timeout(status, remaining, total):
+                if status in (5, 6) and time.monotonic() >= deadline:
+                    raise TimeoutError("انتهت مهلة تحديث قاعدة الكتاب")
+
+            source.backup(target, pages=256, progress=check_timeout)
+
+
+def _index_fingerprint(src, pages, toc):
+    """Match the native page, title, author and catalog inputs, including boundaries."""
+    digest = hashlib.sha256()
+
+    def feed(values):
+        digest.update(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+
+    feed([src.get(k) for k in ("book_title", "edition_label", "author_name", "author_death",
+                              "category_id", "source_type", "pdf_sha256", "txt_sha256")])
+    for page in pages:
+        feed([page[k] for k in ("page_no", "part_label", "printed_label", "pdf_page_no",
+                                "rendered_body", "rendered_foot")])
+    for item in toc:
+        feed([item[k] for k in ("entry_order", "page_no", "parent_order", "title_text")])
+    return digest.hexdigest()
 
 
 def _resolve_or_allocate_author(core, author_name, author_death=None):
@@ -205,36 +223,75 @@ def refresh_shamela_ui_caches():
         pass
 
 
+class _IndexPages:
+    """Repeatable, ordered scans over one WAL snapshot without retaining the book's text."""
+
+    def __init__(self, con, uid):
+        self.con = con
+        self.uid = uid
+        self.count, self.first, self.last = con.execute(
+            "SELECT COUNT(*),MIN(page_no),MAX(page_no) FROM layer4_rendered_pages WHERE book_uid=?",
+            (uid,)).fetchone()
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        for row in self.con.execute(
+            "SELECT page_no, part_label, printed_label, pdf_page_no, rendered_body, rendered_foot "
+            "FROM layer4_rendered_pages WHERE book_uid=? ORDER BY page_no", (self.uid,)
+        ):
+            yield dict(row)
+
+
+@contextmanager
+def _index_snapshot(book_uid):
+    store = get_layers_store()
+    src = store.get_layer1_source(book_uid)
+    if not src:
+        raise ValueError("بيانات الكتاب غير موجودة في مخزن الطبقات")
+    with closing(store._connect(readonly=True)) as con:
+        if not con.execute("SELECT 1 FROM layer4_rendered_pages WHERE book_uid=? LIMIT 1", (book_uid,)).fetchone():
+            store.rebuild_layer4_book(book_uid, missing_only=True)
+        con.execute("BEGIN")
+        pages = _IndexPages(con, book_uid)
+        expected = int(src.get("total_pages") or 0)
+        if not pages or pages.first != 1 or pages.last != len(pages) or (expected and len(pages) != expected):
+            raise ValueError("صفحات الكتاب غير مكتملة، استأنف التحويل قبل الفهرسة")
+        toc = [dict(row) for row in con.execute(
+            "SELECT entry_order, page_no, parent_order, title_text FROM book_toc_entries "
+            "WHERE book_uid=? ORDER BY entry_order", (book_uid,))]
+        yield store, src, pages, toc
+
+
 def sync_book_to_shamela(book_uid, progress_cb=None, snapshot_master=True, refresh_ui=True):
-    """Atomically synchronize a completed custom book from LayersStore into Shamela's native DB & Lucene."""
-    import across
-    import cache
+    """Synchronize one book. Mark it indexed only after SQLite and Lucene both succeed."""
     import dbmanager
     import dirs
     import engine
     import masterdb
-    import pagetextcache
 
-    with _SYNC_LOCK:
+    with _SYNC_LOCK, _index_snapshot(book_uid) as snapshot:
+        store, src, rendered_pages, toc_entries = snapshot
         home = get_shamela_home()
-        store = get_layers_store(home)
-        src = store.get_layer1_source(book_uid)
-        if not src:
-            raise ValueError("بيانات الكتاب غير موجودة في مخزن الطبقات")
-
-        rendered_pages = store.get_rendered_pages(book_uid)
-        if not rendered_pages:
-            store.rebuild_layer4_book(book_uid)
-            rendered_pages = store.get_rendered_pages(book_uid)
-        if not rendered_pages:
-            raise ValueError("لا توجد صفحات جاهزة للفهرسة في الطبقة الرابعة")
-
-        expected = int(src.get("total_pages") or 0)
-        if expected and (len(rendered_pages) != expected or any(
-                int(page["page_no"]) != i for i, page in enumerate(rendered_pages, 1))):
-            raise ValueError("صفحات الكتاب غير مكتملة، استأنف التحويل قبل الفهرسة")
-        toc_entries = store.get_toc_entries(book_uid)
         master_path = dirs.masterDbPath()
+        fingerprint = _index_fingerprint(src, rendered_pages, toc_entries)
+        core = dbmanager.CoreDb()
+        existing_book_id = src.get("shamela_book_id")
+        if existing_book_id:
+            bid = int(existing_book_id)
+            row = core.cur.execute("SELECT major_ondisk,meta_data FROM book WHERE book_id=?", (bid,)).fetchone()
+            if row and json.loads(row[1] or "{}").get("book_uid") != book_uid:
+                raise ValueError("رقم الكتاب مستخدم في سجل آخر")
+            link = src.get("shamela_pdf_rel")
+            if (row and row[0] and src["sync_state"] == "indexed"
+                    and store.indexed_fingerprint(book_uid) == fingerprint
+                    and os.path.isfile(dirs.bookPath(bid))
+                    and (not src.get("pdf_sha256") or (link and os.path.isfile(link)
+                                                       and sha256_file(link) == src["pdf_sha256"]))):
+                if progress_cb:
+                    progress_cb(100, "لم يتغير محتوى الكتاب أو فهرسه")
+                return bid
         if not _check_sqlite_quick(master_path):
             raise RuntimeError("فشل فحص السلامة المسبق لقاعدة master.db")
 
@@ -243,14 +300,9 @@ def sync_book_to_shamela(book_uid, progress_cb=None, snapshot_master=True, refre
                 progress_cb(5, "إنشاء نقطة استعادة لقاعدة البيانات...")
             _snapshot_master_db(home)
 
-        core = dbmanager.CoreDb()
-        existing_book_id = src.get("shamela_book_id")
-        if existing_book_id:
-            book_id = int(existing_book_id)
-        else:
-            max_master = core.cur.execute("SELECT COALESCE(MAX(book_id), 0) FROM book").fetchone()[0]
-            book_id = store.allocate_shamela_book_id(existing_max_in_master=max_master)
-
+        # Reserve the ID before external commits. A retry always targets this ID.
+        max_master = core.cur.execute("SELECT COALESCE(MAX(book_id), 0) FROM book").fetchone()[0]
+        book_id = store.reserve_index_id(book_uid, max_master)
         has_pdf = bool(src.get("vault_pdf_path") and os.path.isfile(src["vault_pdf_path"]))
         pdf_size = int(src["pdf_size_bytes"] or os.path.getsize(src["vault_pdf_path"])) if has_pdf else 0
         pdf_filename = "{}.pdf".format(book_id)
@@ -351,9 +403,15 @@ def sync_book_to_shamela(book_uid, progress_cb=None, snapshot_master=True, refre
                 linked_pdf_path = pdf_entries[0]["file"]
                 os.makedirs(os.path.dirname(linked_pdf_path), exist_ok=True)
                 if not os.path.isfile(linked_pdf_path) or sha256_file(linked_pdf_path) != src["pdf_sha256"]:
-                    shutil.copyfile(src["vault_pdf_path"], linked_pdf_path)
-                    if sha256_file(linked_pdf_path) != src["pdf_sha256"]:
-                        raise RuntimeError("فشل التحقق من سلامة ملف PDF المرتبط بالمكتبة")
+                    staged = str(linked_pdf_path) + ".tmp-" + uuid.uuid4().hex
+                    try:
+                        shutil.copyfile(src["vault_pdf_path"], staged)
+                        if sha256_file(staged) != src["pdf_sha256"]:
+                            raise RuntimeError("فشل التحقق من سلامة ملف PDF المرتبط بالمكتبة")
+                        os.replace(staged, linked_pdf_path)
+                    finally:
+                        if os.path.isfile(staged):
+                            os.unlink(staged)
 
         # Refresh Shamela alphabetical ordering & book_versions.jsonl
         try:
@@ -363,12 +421,12 @@ def sync_book_to_shamela(book_uid, progress_cb=None, snapshot_master=True, refre
             dbmanager._book_versions_dirty = True
             core.writeBookVersions(False)
         except Exception:
-            pass
+            traceback.print_exc()
 
         if progress_cb:
             progress_cb(50, "فهرسة الكتاب تدريجياً في محرك البحث الأصلي (Lucene)...")
 
-        if is_new_author:
+        if is_new_author or (src["sync_state"] == "ready_unindexed" and author_id >= CUSTOM_ID_FLOOR):
             engine.Importer.addAuthor({
                 "id": author_id,
                 "name": author_name,
@@ -427,13 +485,12 @@ def sync_book_to_shamela(book_uid, progress_cb=None, snapshot_master=True, refre
         lucene_book.commitBook()
         engine.Importer.commitBooks()
 
-        if refresh_ui:
-            refresh_shamela_ui_caches()
-
         if not _check_sqlite_quick(master_path) or not _check_sqlite_quick(book_db_path):
             raise RuntimeError("فشل فحص السلامة اللاحق لقاعدة البيانات")
 
-        store.set_sync_state(book_uid, "indexed", shamela_book_id=book_id, shamela_pdf_rel=linked_pdf_path)
+        store.mark_indexed(book_uid, book_id, str(linked_pdf_path) if linked_pdf_path else None, fingerprint)
+        if refresh_ui:
+            refresh_shamela_ui_caches()
         if progress_cb:
             progress_cb(100, "اكتملت إضافة الكتاب وفهرسته بنجاح (رقم الكتاب: {}).".format(book_id))
         return book_id
@@ -601,11 +658,11 @@ def reconcile_indexed_books_on_startup():
         store = get_layers_store()
         con = store._connect(readonly=True)
         try:
-            indexed = dict(con.execute(
-                "SELECT shamela_book_id, book_uid FROM layer1_sources "
-                "WHERE sync_state='indexed' AND shamela_book_id IS NOT NULL "
+            indexed = {bid: (uid, state) for bid, uid, state in con.execute(
+                "SELECT shamela_book_id, book_uid, sync_state FROM layer1_sources "
+                "WHERE sync_state IN ('indexed','ready_unindexed') AND shamela_book_id IS NOT NULL "
                 "AND source_type != 'pdf_to_txt_only'"
-            ))
+            )}
         finally:
             con.close()
         if not indexed:
@@ -618,7 +675,11 @@ def reconcile_indexed_books_on_startup():
                      ",".join("?" for _ in group) + ")")
             ready = {r[0] for r in core.cur.execute(query, group).fetchall()}
             for bid in group:
-                if bid not in ready:
-                    sync_book_to_shamela(indexed[bid])
+                uid, state = indexed[bid]
+                if bid not in ready or state == "ready_unindexed":
+                    try:
+                        sync_book_to_shamela(uid)
+                    except Exception:
+                        traceback.print_exc()
     except Exception:
-        pass
+        traceback.print_exc()

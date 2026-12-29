@@ -25,6 +25,7 @@ BASE = Path(__file__).resolve().parent
 MODELS = BASE / "models" / "turath"
 _init_lock = threading.Lock()
 _reader = None
+_reader_key = None
 _detector_lock = threading.Lock()
 _recognition_lock = threading.Lock()
 
@@ -109,44 +110,50 @@ def signature(mode, lang):
 
 def model():
     """Return thread-safe singleton Waraqa instance using thread-local `dims` tracking."""
-    global _reader
-    if _reader is None:
-        with _init_lock:
-            if _reader is None:
-                from waraqa import Waraqa
+    global _reader, _reader_key
+    mode = ocr_tuning.active_mode.get()
+    key = (ocr_tuning.cpu_only(), mode == "vlm_max", os.getenv("SHAMELA_DISABLE_DML"))
+    with _init_lock:
+        if _reader is None or _reader_key != key:
+            from waraqa import Waraqa
 
-                gpu_cfg = ocr_tuning.get_config().get("gpu_acceleration") or {}
-                onnx_threads = max(2, min(os.cpu_count() or 4, int(gpu_cfg.get("onnx_cpu_threads") or 4)))
+            cfg = ocr_tuning.get_config()["gpu_acceleration"]
+            workers = ocr_tuning.compute_optimal_prefetch_workers(mode, ocr_tuning.available_memory_mib())
+            onnx_threads = max(1, min(int(cfg["onnx_cpu_threads"]), ocr_tuning.available_cpus() // workers))
 
-                class ThreadSafeMetered(Waraqa):
-                    def __init__(self, *args, **kwargs):
-                        self._tls = threading.local()
-                        super().__init__(*args, **kwargs)
+            class ThreadSafeMetered(Waraqa):
+                def __init__(self, *args, **kwargs):
+                    self._tls = threading.local()
+                    super().__init__(*args, **kwargs)
 
-                    @property
-                    def dims(self) -> list:
-                        d = getattr(self._tls, "dims", None)
-                        if d is None:
-                            d = []
-                            self._tls.dims = d
-                        return d
+                @property
+                def dims(self) -> list:
+                    d = getattr(self._tls, "dims", None)
+                    if d is None:
+                        d = []
+                        self._tls.dims = d
+                    return d
 
-                    @dims.setter
-                    def dims(self, value: list) -> None:
-                        self._tls.dims = list(value)
+                @dims.setter
+                def dims(self, value: list) -> None:
+                    self._tls.dims = list(value)
 
-                    def _recognize_lines(self, inputs):
-                        self.dims.extend([list(a.shape[::-1]) for a in inputs])
-                        if "DmlExecutionProvider" in self.session.get_providers():
-                            with _recognition_lock:
-                                return super()._recognize_lines(inputs)
-                        return super()._recognize_lines(inputs)
+                def _recognize_lines(self, inputs):
+                    self.dims.extend([list(a.shape[::-1]) for a in inputs])
+                    if "DmlExecutionProvider" in self.session.get_providers():
+                        with _recognition_lock:
+                            return super()._recognize_lines(inputs)
+                    return super()._recognize_lines(inputs)
 
-                _reader = ThreadSafeMetered(MODELS / "v1.onnx", onnx_threads, MODELS / "lines.onnx")
-    return _reader
+            _reader = ThreadSafeMetered(MODELS / "v1.onnx", onnx_threads, MODELS / "lines.onnx")
+            _reader_key = key
+        return _reader
 
 
 def read(reader, images, limit=24):
+    if ocr_tuning.cpu_only():
+        # Long lines have wide intermediate ONNX tensors. Limit peak memory per page.
+        limit = min(limit, 4 if ocr_tuning.available_memory_mib() < 2000 else 10)
     ret = []
     for j in range(0, len(images), limit):
         group = images[j : j + limit]
@@ -502,6 +509,7 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
             page_width_pt=float(p.rect.width),
             page_height_pt=float(p.rect.height),
             native_scan_dpi=int(native or 0),
+            dense_tashkeel_hint=sum(bool(unicodedata.combining(ch)) for ch in layer) > 0.1 * max(1, len(layer)),
         )
         sources = [[i["width"], i["height"]] for i in hybrid.safe_image_info(doc, p)]
         pix = p.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
@@ -559,6 +567,15 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
         return dict(**info, text="", method="blank", engine_tier="blank", confidence=None, words=[])
 
     raw_gray_arr = prep.raw_gray if prep.raw_gray is not None else prep.gray
+
+    if not ocr_tuning.cpu_only(mode):
+        import vlm_local
+        status = vlm_local.vlm_hardware_status()
+        if not status.get("available"):
+            flags.append("Nuqta غير متاح، استُخدم مسار OCR المحلي • " + str(status.get("reason", ""))[:120])
+            mode = "cpu_fast"
+    else:
+        mode = "cpu_fast"
 
     # Direct High-Occupancy GPU Route for `vlm_max` mode (after fast Tier 1.5 Manuscript Facsimile Guard!)
     if mode == "vlm_max":
@@ -720,7 +737,7 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
             orig_marks = sum(unicodedata.combining(c) > 0 for c in s)
             alt_marks = sum(unicodedata.combining(c) > 0 for c in alt.text)
             min_gain = 0.015 if (role == "header" or conf < 0.90) else 0.025
-            keeps_marks = conf < 0.92 or role == "header" or alt_marks >= orig_marks
+            keeps_marks = broken_orig or alt_marks >= orig_marks
             if alt.text.strip() and not hybrid.odd(alt.text) and sane_len and keeps_marks and (
                 broken_orig or alt.confidence >= conf + min_gain
             ):
@@ -748,6 +765,12 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
         # Tier 4b: Canonicalize Arabic combining marks
         line["text"] = ocr_arbitrate.canonicalize_arabic_marks(line["text"])
         lines.append(line)
+
+    if geometry["route"] in ("page", "page-with-notes"):
+        margins = ocr_arbitrate.mark_side_notes(lines, w, h)
+        if margins:
+            flags.append("هوامش جانبية مفصولة للمراجعة")
+            geometry["side_notes"] = margins
 
     if ghost_dropped:
         info["ghost_ornaments_filtered"] = ghost_dropped
@@ -790,6 +813,17 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
         illumination_flattened=prep.illumination_flattened,
         two_columns=(prep.two_columns or geometry["route"] in ("columns", "spread")),
     )
+    if arb["decision"] == "cpu_line_check":
+        from pdfengine import recognize_cpu_line
+        for idx in arb["rescue_line_indices"]:
+            line = lines[idx]
+            x, y, u, v = line["pixels"]
+            try:
+                alt, score = recognize_cpu_line(im.crop((x, y, u, v)), dpi)
+            except (ImportError, RuntimeError, OSError, ValueError) as exc:
+                flags.append("تعذر تدقيق السطر " + str(exc)[:90])
+                break
+            ocr_arbitrate.compare_cpu_line(line, alt, score)
     info["arbitration"] = arb
     engine_tier = "waraqa"
     method_used = "waraqa"

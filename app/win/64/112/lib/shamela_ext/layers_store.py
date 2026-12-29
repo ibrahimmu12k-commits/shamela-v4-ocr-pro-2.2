@@ -8,6 +8,7 @@ Layer 4 (layer4_rendered_pages): Deterministically rendered text for display & S
 """
 from __future__ import print_function
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -39,9 +40,7 @@ def sha256_file(path):
 
 
 SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
+BEGIN IMMEDIATE;
 
 CREATE TABLE IF NOT EXISTS global_settings (
     key TEXT PRIMARY KEY,
@@ -169,6 +168,18 @@ CREATE TABLE IF NOT EXISTS book_toc_entries (
     parent_order INTEGER NOT NULL DEFAULT 0,
     title_text TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_added_order ON layer1_sources(created_at DESC, shamela_book_id DESC);
+CREATE INDEX IF NOT EXISTS idx_source_state ON layer1_sources(sync_state, shamela_book_id);
+CREATE INDEX IF NOT EXISTS idx_latest_job ON conversion_jobs(book_uid, job_id DESC);
+CREATE INDEX IF NOT EXISTS idx_raw_method ON layer2_raw_pages(book_uid, method);
+CREATE INDEX IF NOT EXISTS idx_patch_status ON layer3_patches(book_uid, status, page_no);
+CREATE INDEX IF NOT EXISTS idx_toc_order ON book_toc_entries(book_uid, entry_order);
+
+CREATE TABLE IF NOT EXISTS native_index_state (
+    book_uid TEXT PRIMARY KEY REFERENCES layer1_sources(book_uid) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL
+);
 """
 
 
@@ -211,37 +222,56 @@ class LayersStore(object):
     def __init__(self, db_path, vault_dir=None):
         self.db_path = str(db_path)
         parent = os.path.dirname(os.path.abspath(self.db_path))
-        if not os.path.isdir(parent):
-            os.makedirs(parent)
+        os.makedirs(parent, exist_ok=True)
         self.vault_dir = str(vault_dir) if vault_dir else os.path.join(parent, "custom_vault")
-        if not os.path.isdir(self.vault_dir):
-            os.makedirs(self.vault_dir)
+        os.makedirs(self.vault_dir, exist_ok=True)
         self._init_db()
 
     def _connect(self, readonly=False):
-        if readonly:
-            uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
-            con = sqlite3.connect(uri, uri=True, timeout=30.0)
-            con.execute("PRAGMA query_only = ON")
-        else:
-            con = sqlite3.connect(self.db_path, timeout=30.0)
-            con.execute("PRAGMA foreign_keys = ON")
-            con.execute("PRAGMA busy_timeout = 30000")
-        con.row_factory = sqlite3.Row
-        return con
+        target = Path(self.db_path).resolve().as_uri() + "?mode=ro" if readonly else self.db_path
+        con = sqlite3.connect(target, uri=readonly, timeout=30.0)
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA busy_timeout=30000")
+            con.execute("PRAGMA foreign_keys=ON")
+            con.execute("PRAGMA query_only=ON" if readonly else "PRAGMA synchronous=NORMAL")
+            return con
+        except BaseException:
+            con.close()
+            raise
 
     def _init_db(self):
-        con = self._connect(readonly=False)
+        con = self._connect()
         try:
+            # A second process can enter during the first switch to WAL.
+            for attempt in range(6):
+                try:
+                    if con.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                        raise RuntimeError("تعذر تفعيل WAL لمخزن الطبقات")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or attempt == 5:
+                        raise
+                    time.sleep(0.025 * 2 ** attempt)
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_index_state'").fetchone():
+                return
             con.executescript(SCHEMA_SQL)
-            cols = set(
-                r[1] for r in con.execute("PRAGMA table_info(conversion_jobs)").fetchall()
-            )
+            cols = {r[1] for r in con.execute("PRAGMA table_info(conversion_jobs)")}
             if "job_options_json" not in cols:
-                con.execute(
-                    "ALTER TABLE conversion_jobs ADD COLUMN job_options_json TEXT NOT NULL DEFAULT '{}'"
-                )
+                con.execute("ALTER TABLE conversion_jobs ADD COLUMN job_options_json TEXT NOT NULL DEFAULT '{}'")
             con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    @contextmanager
+    def checkpoint_writer(self):
+        """Own one connection per writer thread. Each page remains a separate transaction."""
+        con = self._connect()
+        try:
+            yield con
         finally:
             con.close()
 
@@ -331,11 +361,12 @@ class LayersStore(object):
                     if conversion_mode is not None and (
                         existing["ocr_mode"] != conversion_mode or
                         opts.get("skip_manuscripts") != skip_manuscripts or
-                        (existing["job_status"] == "completed" and opts.get("release") != "1.4")
+                        (existing["job_status"] == "completed" and opts.get("release") != "cpu-2")
                     ):
                         continue
-                    if os.path.isfile(existing["vault_pdf_path"] or ""):
-                        return dict(existing), True
+                    source = self._local_source(existing)
+                    if os.path.isfile(source["vault_pdf_path"] or ""):
+                        return source, True
             finally:
                 con.close()
 
@@ -370,6 +401,15 @@ class LayersStore(object):
         con = self._connect(readonly=False)
         try:
             con.execute("BEGIN IMMEDIATE")
+            if source_type != "pdf_to_txt_only" and (pdf_sha or txt_sha):
+                # Re-check inside the write transaction after the potentially long vault copy.
+                duplicate = con.execute(
+                    "SELECT 1 FROM layer1_sources WHERE source_type != 'pdf_to_txt_only' "
+                    "AND pdf_sha256 IS ? AND txt_sha256 IS ? AND edition_label=? LIMIT 1",
+                    (pdf_sha, txt_sha, (edition_label or "").strip()),
+                ).fetchone()
+                if duplicate:
+                    raise ValueError("أضيف الكتاب نفسه أثناء نسخ الملف")
             con.execute(
                 """
                 INSERT INTO layer1_sources (
@@ -402,21 +442,34 @@ class LayersStore(object):
                     now,
                 ),
             )
-            con.commit()
             row = con.execute("SELECT * FROM layer1_sources WHERE book_uid = ?", (book_uid,)).fetchone()
+            con.commit()
             return dict(row), False
         except Exception:
             if con.in_transaction:
                 con.rollback()
+                shutil.rmtree(book_vault)
             raise
         finally:
             con.close()
+
+    def _local_source(self, row):
+        """Prefer the vault beside this database when the portable directory has moved."""
+        source = dict(row)
+        uid = source["book_uid"]
+        if len(uid) == 32 and all(c in "0123456789abcdef" for c in uid):
+            for kind in ("pdf", "txt"):
+                field = "vault_" + kind + "_path"
+                local = os.path.join(self.vault_dir, uid, "source_original." + kind)
+                if source.get(field) and os.path.isfile(local):
+                    source[field] = local
+        return source
 
     def get_layer1_source(self, book_uid):
         con = self._connect(readonly=True)
         try:
             row = con.execute("SELECT * FROM layer1_sources WHERE book_uid = ?", (book_uid,)).fetchone()
-            return dict(row) if row else None
+            return self._local_source(row) if row else None
         finally:
             con.close()
 
@@ -426,7 +479,7 @@ class LayersStore(object):
             row = con.execute(
                 "SELECT * FROM layer1_sources WHERE shamela_book_id = ?", (int(shamela_book_id),)
             ).fetchone()
-            return dict(row) if row else None
+            return self._local_source(row) if row else None
         finally:
             con.close()
 
@@ -434,8 +487,8 @@ class LayersStore(object):
         con = self._connect(readonly=False)
         try:
             con.execute(
-                "UPDATE layer1_sources SET total_pages = ?, updated_at = ? WHERE book_uid = ?",
-                (int(total_pages), int(time.time()), book_uid),
+                "UPDATE layer1_sources SET total_pages = ?, updated_at = ? WHERE book_uid = ? AND total_pages != ?",
+                (int(total_pages), int(time.time()), book_uid, int(total_pages)),
             )
             con.commit()
         finally:
@@ -464,6 +517,7 @@ class LayersStore(object):
         opts_json = json.dumps(job_options, ensure_ascii=False) if job_options is not None else None
         con = self._connect(readonly=False)
         try:
+            con.execute("BEGIN IMMEDIATE")
             existing = con.execute(
                 "SELECT * FROM conversion_jobs WHERE book_uid = ? AND job_kind = ? ORDER BY job_id DESC LIMIT 1",
                 (book_uid, job_kind),
@@ -526,6 +580,7 @@ class LayersStore(object):
         now = int(time.time())
         con = self._connect(readonly=False)
         try:
+            con.execute("BEGIN IMMEDIATE")
             job = con.execute("SELECT * FROM conversion_jobs WHERE job_id = ?", (int(job_id),)).fetchone()
             if not job:
                 return
@@ -594,12 +649,15 @@ class LayersStore(object):
         ocr_meta=None,
         part_label=None,
         proposals=None,
+        writer=None,
     ):
         """Atomically persist immutable Layer 2 raw page and update job checkpoint."""
         now = int(time.time())
         raw_sha = sha256_text(raw_full_text)
         meta_json = json.dumps(ocr_meta or {}, ensure_ascii=False)
-        con = self._connect(readonly=False)
+        if int(page_no) < 1 or method == "error":
+            raise ValueError("تعذر حفظ صفحة غير صالحة")
+        con = writer if writer is not None else self._connect()
         try:
             con.execute("BEGIN IMMEDIATE")
             if part_label is None:
@@ -634,32 +692,30 @@ class LayersStore(object):
                         now,
                     ),
                 )
-            if proposals is not None and not exists:
+            if not exists:
                 if proposals:
                     if any(int(p["page_no"]) != int(page_no) for p in proposals):
                         raise ValueError("مقترحات التصحيح تخص صفحة أخرى")
                     self._save_proposals_in_tx(con, book_uid, proposals, True)
                 else:
                     self._rebuild_page_in_tx(con, book_uid, page_no)
-            if job_id:
-                done_cnt = con.execute(
-                    "SELECT COUNT(*) FROM layer2_raw_pages WHERE book_uid = ?", (book_uid,)
-                ).fetchone()[0]
-                con.execute(
-                    """
-                    UPDATE conversion_jobs
-                    SET done_pages = ?, last_page_completed = ?, updated_at = ?
-                    WHERE job_id = ?
-                    """,
-                    (int(done_cnt), int(page_no), now, int(job_id)),
+            if job_id and not exists:
+                # The worker reconciles the counter once at resume. Avoid COUNT(*) per page.
+                updated = con.execute(
+                    "UPDATE conversion_jobs SET done_pages=done_pages+1, "
+                    "last_page_completed=?, updated_at=? WHERE job_id=? AND book_uid=?",
+                    (int(page_no), now, int(job_id), book_uid),
                 )
+                if updated.rowcount != 1:
+                    raise ValueError("مهمة التحويل لا تطابق الكتاب")
             con.commit()
         except Exception:
             if con.in_transaction:
                 con.rollback()
             raise
         finally:
-            con.close()
+            if writer is None:
+                con.close()
 
     def is_layer3_active(self, con, book_uid):
         g = con.execute("SELECT value FROM global_settings WHERE key = 'layer3_global_enabled'").fetchone()
@@ -948,6 +1004,37 @@ class LayersStore(object):
             raise
         finally:
             con.close()
+
+    def reserve_index_id(self, book_uid, master_max):
+        """Reserve a stable ID even if another worker indexes a different book concurrently."""
+        with self.checkpoint_writer() as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT shamela_book_id FROM layer1_sources WHERE book_uid=?", (book_uid,)).fetchone()
+            if not row:
+                raise KeyError(book_uid)
+            bid = row[0]
+            if bid is None:
+                local_max = con.execute("SELECT MAX(shamela_book_id) FROM layer1_sources").fetchone()[0]
+                bid = max(self.CUSTOM_BOOK_ID_START, int(master_max) + 1, int(local_max or 0) + 1)
+            con.execute("UPDATE layer1_sources SET sync_state='ready_unindexed', shamela_book_id=?, "
+                        "updated_at=? WHERE book_uid=?", (bid, int(time.time()), book_uid))
+            return bid
+
+    def indexed_fingerprint(self, book_uid):
+        con = self._connect(readonly=True)
+        try:
+            row = con.execute("SELECT fingerprint FROM native_index_state WHERE book_uid=?", (book_uid,)).fetchone()
+            return row[0] if row else None
+        finally:
+            con.close()
+
+    def mark_indexed(self, book_uid, book_id, linked_pdf, fingerprint):
+        with self.checkpoint_writer() as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("INSERT OR REPLACE INTO native_index_state VALUES (?, ?)", (book_uid, fingerprint))
+            con.execute("UPDATE layer1_sources SET sync_state='indexed', shamela_book_id=?, "
+                        "shamela_pdf_rel=COALESCE(?,shamela_pdf_rel), updated_at=? WHERE book_uid=?",
+                        (book_id, linked_pdf, int(time.time()), book_uid))
 
     def iter_rendered_text(self, book_uid):
         con = self._connect(readonly=True)

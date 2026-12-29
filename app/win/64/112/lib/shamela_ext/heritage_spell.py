@@ -81,7 +81,7 @@ SAFE_VISUAL_OCR_FIXES = {
     "هذأ": ("هذا", "خطأ بصري في OCR: همزة زائدة فوق ألف اسم الإشارة «هذا»", 0.97, None),
 }
 
-_TOKEN_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\ufffd]+")
+_TOKEN_RE = re.compile(r"[\u0620-\u065F\u066E-\u06D3\u06D5-\u06ED\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\ufffd]+")
 
 
 def _in_quranic_brackets(text, pos):
@@ -145,6 +145,8 @@ def _scan_field(text, field_target, page_no, ocr_meta):
             continue
 
         # 2. Never touch Qur'anic spans, vocalized words, or protected isnad/proper/terminology contexts
+        if tok not in SAFE_VISUAL_OCR_FIXES:
+            continue
         if _in_quranic_brackets(text, start):
             continue
         if prev_base in QURAN_MARKERS or prev2_base in QURAN_MARKERS:
@@ -155,38 +157,41 @@ def _scan_field(text, field_target, page_no, ocr_meta):
             continue
 
         # 3. Check strictly verified visual OCR fix table
-        if tok in SAFE_VISUAL_OCR_FIXES:
-            after_tok, reason, conf, req_prev = SAFE_VISUAL_OCR_FIXES[tok]
-            if req_prev is not None and prev_base not in req_prev:
-                # Ambiguous without clear collocation -> mark needs_review instead of auto-changing!
-                proposals.append({
-                    "page_no": page_no,
-                    "field_target": field_target,
-                    "char_start": start,
-                    "char_end": end,
-                    "before_text": tok,
-                    "after_text": after_tok,
-                    "reason": reason + " (بانتظار التحقق من الصفحة الأصلية)",
-                    "confidence": 0.80,
-                    "status": "needs_review",
-                    "page_verify_ref": verify_base,
-                    "source_kind": "auto_visual_ocr",
-                })
-            else:
-                status = "approved" if conf >= 0.96 else "proposed"
-                proposals.append({
-                    "page_no": page_no,
-                    "field_target": field_target,
-                    "char_start": start,
-                    "char_end": end,
-                    "before_text": tok,
-                    "after_text": after_tok,
-                    "reason": reason,
-                    "confidence": conf,
-                    "status": status,
-                    "page_verify_ref": verify_base,
-                    "source_kind": "auto_visual_ocr",
-                })
+        after_tok, reason, conf, req_prev = SAFE_VISUAL_OCR_FIXES[tok]
+        if req_prev is not None and prev_base not in req_prev:
+            # Ambiguous without clear collocation -> mark needs_review instead of auto-changing!
+            proposals.append({
+                "page_no": page_no,
+                "field_target": field_target,
+                "char_start": start,
+                "char_end": end,
+                "before_text": tok,
+                "after_text": after_tok,
+                "reason": reason + " (بانتظار التحقق من الصفحة الأصلية)",
+                "confidence": 0.80,
+                "status": "needs_review",
+                "page_verify_ref": verify_base,
+                "source_kind": "auto_visual_ocr",
+            })
+        else:
+            meta = ocr_meta or {}
+            # Digital words and ambiguous readings require the editor's consent.
+            verify = (meta.get("method") in ("pdf", "qalam", "txt", "pdf_txt")
+                      or tok == "فئ" or float(meta.get("confidence") or 0) < 75)
+            status = "needs_review" if verify else ("approved" if conf >= 0.96 else "proposed")
+            proposals.append({
+                "page_no": page_no,
+                "field_target": field_target,
+                "char_start": start,
+                "char_end": end,
+                "before_text": tok,
+                "after_text": after_tok,
+                "reason": reason,
+                "confidence": conf,
+                "status": status,
+                "page_verify_ref": verify_base,
+                "source_kind": "auto_visual_ocr",
+            })
 
     # 4. Incorporate OCR engine's own visual audit queue (evidence.audit review_queue) as 'needs_review'
     if field_target == "body" and ocr_meta:

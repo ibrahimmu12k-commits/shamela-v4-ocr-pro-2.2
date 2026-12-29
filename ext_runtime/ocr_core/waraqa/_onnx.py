@@ -15,16 +15,14 @@ from pathlib import Path
 _THIS_DIR = Path(__file__).resolve().parent
 _DML_PKG_DIR = _THIS_DIR.parent / "models" / "dml"
 
-try:
-    import ocr_tuning
-    _GPU_CFG = (ocr_tuning.get_config().get("gpu_acceleration") or {})
-except Exception:
-    _GPU_CFG = {}
+import ocr_tuning
+_GPU_CFG = ocr_tuning.get_config().get("gpu_acceleration") or {}
 
 # Load bundled onnxruntime-directml (which provides BOTH DmlExecutionProvider and CPUExecutionProvider)
 # when available and not explicitly forced into CPU-only mode.
 if (
     _DML_PKG_DIR.is_dir()
+    and not ocr_tuning.cpu_only()
     and "onnxruntime" not in sys.modules
     and os.environ.get("SHAMELA_DISABLE_DML") != "1"
     and _GPU_CFG.get("onnx_dml_line_detector_in_hybrid", True)
@@ -33,7 +31,19 @@ if (
     if dml_str not in sys.path:
         sys.path.insert(0, dml_str)
 
-import onnxruntime as ort
+try:
+    import onnxruntime as ort
+except (ImportError, OSError):
+    # A DirectML binary can be present but incompatible with this Windows build.
+    if str(_DML_PKG_DIR) not in sys.path:
+        raise
+    import warnings
+    warnings.warn("DirectML unavailable, using the isolated CPU runtime", RuntimeWarning)
+    sys.path.remove(str(_DML_PKG_DIR))
+    for name in tuple(sys.modules):
+        if name.startswith("onnxruntime."):
+            sys.modules.pop(name)
+    import onnxruntime as ort
 
 
 def _can_use_dml_for_detector(model_path: str | Path) -> bool:
@@ -41,7 +51,7 @@ def _can_use_dml_for_detector(model_path: str | Path) -> bool:
     name = Path(model_path).name.lower()
     if name != "lines.onnx":
         return False
-    if os.environ.get("SHAMELA_DISABLE_DML") == "1" or os.environ.get("SHAMELA_ACTIVE_OCR_MODE") in ("vlm_max", "cpu_fast", "fast"):
+    if os.environ.get("SHAMELA_DISABLE_DML") == "1" or ocr_tuning.cpu_only() or ocr_tuning.active_mode.get() == "vlm_max":
         return False
     try:
         cfg = (ocr_tuning.get_config().get("gpu_acceleration") or {})
@@ -54,7 +64,7 @@ def _can_use_dml_for_detector(model_path: str | Path) -> bool:
     # Verify discrete GPU has >= 900 MiB free VRAM so DML never contends with VLM
     if os.name == "nt":
         try:
-            smi = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe"
+            smi = Path(os.environ["SystemRoot"]) / "System32" / "nvidia-smi.exe"
             if smi.is_file():
                 out = subprocess.check_output(
                     [str(smi), "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
@@ -76,7 +86,7 @@ def session(model_path: str | Path, threads: int | None = None) -> ort.Inference
     except Exception:
         default_threads = 4
 
-    eff_threads = max(default_threads, int(threads or 0))
+    eff_threads = max(1, min(ocr_tuning.available_cpus(), int(threads or default_threads)))
     use_dml = _can_use_dml_for_detector(model_path)
 
     if use_dml:
@@ -92,12 +102,18 @@ def session(model_path: str | Path, threads: int | None = None) -> ort.Inference
                 dml_opts,
                 providers=[("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"],
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            import warnings
+            warnings.warn("DirectML session failed: " + str(exc), RuntimeWarning)
 
     options = ort.SessionOptions()
     options.log_severity_level = 3
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     options.intra_op_num_threads = eff_threads
     options.inter_op_num_threads = 1
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    if ocr_tuning.cpu_only():
+        # Dynamic line widths otherwise retain the largest page's intermediate buffers.
+        options.enable_cpu_mem_arena = False
+        options.enable_mem_pattern = False
     return ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
